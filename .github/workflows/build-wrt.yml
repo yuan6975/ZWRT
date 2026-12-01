@@ -1,0 +1,174 @@
+# ZWRT (SG350H) 在线编译工作流
+# 用法：把你 fork 的 ZWRT 仓库里新建 .github/workflows/build-zwrt.yml，把本文件内容贴进去
+# 然后到 Actions 页面手动 Run workflow，或每次 push 自动编译
+
+name: Build ZWRT (SG350H)
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: '目标机型'
+        required: true
+        default: 'star_sg350h'
+        type: choice
+        options:
+          - star_sg350h
+          - zte_f7005mv3
+          - zte_g7615
+          - zte_g7615av5
+          - zte_zxslc-sr1010
+          - zte_zxslc-sr1010-max
+      add_extra_packages:
+        description: '是否加入 timecontrol / socat / DDNS / IPTV'
+        required: true
+        default: true
+        type: boolean
+      upload_release:
+        description: '是否发布到 GitHub Release'
+        required: true
+        default: true
+        type: boolean
+  push:
+    branches: [ master, main ]
+    paths:
+      - 'target/linux/zte/**'
+      - 'package/**'
+      - '.github/workflows/build-zwrt.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zwrt-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 释放磁盘空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+                      /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          df -h .
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt update -y
+          sudo apt install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
+            g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev \
+            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano \
+            ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs \
+            upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: 缓存下载与 ccache
+        uses: actions/cache@v4
+        with:
+          path: |
+            dl
+            .ccache
+          key: zwrt-cache-${{ hashFiles('feeds.conf.default') }}-${{ github.run_id }}
+          restore-keys: |
+            zwrt-cache-${{ hashFiles('feeds.conf.default') }}-
+            zwrt-cache-
+
+      - name: 安装 Feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: 添加第三方软件包
+        if: ${{ inputs.add_extra_packages }}
+        run: |
+          mkdir -p package/custom
+
+          # 1) luci-app-timecontrol（js 分支，包体在子目录）
+          git clone --depth 1 -b js https://github.com/gaobin89/luci-app-timecontrol.git /tmp/timecontrol
+          cp -r /tmp/timecontrol/luci-app-timecontrol package/custom/
+
+          # 2) luci-app-socat（mylucien 版：仓库根目录即包体，依赖已适配新版 LuCI / FW4）
+          git clone --depth 1 https://github.com/mylucien/luci-app-socat.git package/custom/luci-app-socat
+
+          echo "--- 已添加的第三方包 ---"
+          ls -1 package/custom/
+
+      - name: 生成配置
+        run: |
+          DEVICE="${{ inputs.device || 'star_sg350h' }}"
+          cat > .config <<EOF
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y
+          EOF
+
+          if [ "${{ inputs.add_extra_packages }}" = "true" ]; then
+            cat >> .config <<'EOF'
+          CONFIG_PACKAGE_luci-app-ddns=y
+          CONFIG_PACKAGE_ddns-scripts=y
+          CONFIG_PACKAGE_bind-host=y
+          CONFIG_PACKAGE_luci-app-zte-iptv=y
+          CONFIG_PACKAGE_luci-app-timecontrol=y
+          CONFIG_PACKAGE_luci-app-socat=y
+          CONFIG_PACKAGE_openssh-sftp-server=y
+          EOF
+          fi
+
+          make defconfig
+          echo "--- 关键配置项 ---"
+          grep -E 'CONFIG_TARGET_zte|CONFIG_PACKAGE_(luci-app-(ddns|zte-iptv|timecontrol|socat)|ddns-scripts|bind-host|openssh-sftp-server)' .config || true
+
+      - name: 下载源码包
+        run: |
+          make download -j$(nproc) || make download -j1
+          find dl -size -1024c -exec rm -f {} \;
+
+      - name: 编译固件
+        run: |
+          make -j$(nproc) || make -j1 V=s
+
+      - name: 收集产物
+        id: collect
+        run: |
+          mkdir -p artifacts
+          SUCCESS=0
+          for d in bin/targets/zte/zx279133 bin/targets/zte/zx279132; do
+            [ -d "$d" ] || continue
+            find "$d" -maxdepth 1 -type f \( -name '*sysupgrade*.bin' -o -name '*initramfs*.bin' -o -name '*.itb' \) \
+              -exec cp {} artifacts/ \; && SUCCESS=1
+          done
+          ls -lh artifacts/
+          echo "success=$SUCCESS" >> $GITHUB_OUTPUT
+
+      - name: 上传 Artifacts
+        if: steps.collect.outputs.success == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-${{ inputs.device || 'star_sg350h' }}-${{ github.run_number }}
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 发布 Release
+        if: ${{ inputs.upload_release && steps.collect.outputs.success == '1' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: zwrt-${{ inputs.device || 'star_sg350h' }}-${{ github.run_number }}
+          name: ZWRT ${{ inputs.device || 'star_sg350h' }} #${{ github.run_number }}
+          body: |
+            自动编译产物
+            - 源码：${{ github.repository }} @ ${{ github.sha }}
+            - 机型：${{ inputs.device || 'star_sg350h' }}
+            - 附加包：timecontrol / socat / DDNS / IPTV（若勾选）
+            - 刷机有风险，请先备份原厂固件与校准数据
+          files: artifacts/*
