@@ -125,7 +125,6 @@ jobs:
           CONFIG_PACKAGE_luci-app-upnp=y
           CONFIG_PACKAGE_openssh-sftp-server=y
           CONFIG_PACKAGE_curl=y
-          CONFIG_PACKAGE_libcurl4=y
           CONFIG_PACKAGE_wget-ssl=y
           EOF
           fi
