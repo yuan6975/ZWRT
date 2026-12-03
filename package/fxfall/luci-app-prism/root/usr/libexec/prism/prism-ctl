@@ -18,14 +18,16 @@ FWMARK_HEX="0x162"
 FWMARK_MASK="0xffffffff"
 RT_TABLE="2022"
 RT_PREF="2022"
+TPROXY_FWMARK_HEX="0x163"
+TPROXY_RT_TABLE="2023"
+TPROXY_RT_PREF="2023"
 
 log_msg() {
 	logger -t prism "$*"
 	mkdir -p "$RUNTIME_DIR"
 	local logf="$RUNTIME_DIR/prism.log" sz=0
 	if [ -f "$logf" ]; then
-		sz="$(wc -c < "$logf" 2>/dev/null | tr -d ' ' || echo 0)"
-		case "$sz" in ''|*[!0-9]*) sz=0 ;; esac
+		sz="$(file_size_bytes "$logf")"
 		if [ "$sz" -gt 65536 ]; then
 			tail -n 250 "$logf" > "${logf}.trim.$$" 2>/dev/null && \
 				mv -f "${logf}.trim.$$" "$logf" 2>/dev/null || rm -f "${logf}.trim.$$"
@@ -68,17 +70,30 @@ is_tcp_port_listening() {
 }
 
 file_size_bytes() {
-	local f="${1:-}" sz=0
+	local f="${1:-}" sz=""
 	[ -f "$f" ] || { printf '0\n'; return 0; }
-	sz="$(wc -c < "$f" 2>/dev/null | tr -d ' ' || echo 0)"
+	if command -v stat >/dev/null 2>&1; then
+		sz="$(stat -L -c %s -- "$f" 2>/dev/null || true)"
+	fi
+	case "$sz" in
+		''|*[!0-9]*)
+			sz="$(LC_ALL=C ls -Lln -- "$f" 2>/dev/null | awk 'NR == 1 { print $5; exit }' || true)"
+			;;
+	esac
 	case "$sz" in ''|*[!0-9]*) sz=0 ;; esac
 	printf '%s\n' "$sz"
+}
+
+nft_table_exists() {
+	local tbl="${1:-}"
+	[ -n "$tbl" ] || return 1
+	nft list tables inet 2>/dev/null | grep -qx "table inet $tbl"
 }
 
 probe_core_version() {
 	local bin="$1" out line sig cache_file="$RUNTIME_DIR/core_version.cache" cached_sig cached_ver
 	[ -n "$bin" ] && [ -x "$bin" ] || return 1
-	sig="${bin}|$(ls -l "$bin" 2>/dev/null | awk '{print $5":"$6":"$7":"$8}' || true)"
+	sig="${bin}|$(LC_ALL=C ls -Lln -- "$bin" 2>/dev/null | awk 'NR == 1 { print $5":"$6":"$7":"$8; exit }' || true)"
 	if [ -s "$cache_file" ]; then
 		cached_sig="$(sed -n '1p' "$cache_file" 2>/dev/null || true)"
 		cached_ver="$(sed -n '2p' "$cache_file" 2>/dev/null || true)"
@@ -165,16 +180,23 @@ load_uci_cfg() {
 	config_load prism
 	config_get CFG_ENABLED config enabled "0"
 	config_get CFG_MODE config mode "rule"
+	config_get CFG_LOG_LEVEL config log_level "warning"
 	config_get CFG_IPV6 config ipv6 "1"
-	config_get CFG_CORE_MODE config core_mode "local"
+	config_get CFG_CORE_MODE config core_mode "github"
 	config_get CFG_CORE_PATH config core_path "/etc/prism/core/mihomo"
-	config_get CFG_GH_REPO config github_repo "MetaCubeX/mihomo"
+	config_get CFG_GH_REPO config github_repo "v62p7w24s9-pixel/mihomo-zte"
 	config_get CFG_GH_CHANNEL config github_channel "stable"
 	config_get CFG_GH_PROXY config github_proxy ""
 	config_get CFG_PLUGIN_REPO config plugin_repo ""
 	config_get CFG_STORAGE config storage_dir "/etc/prism"
 	config_get CFG_RSVD_MEM config use_reserved_mem "1"
 	config_get CFG_NPU config npu_offload "1"
+	config_get CFG_DATAPLANE_MODE config dataplane_mode "tun"
+	case "$CFG_DATAPLANE_MODE" in
+		hybrid) ;;
+		*) CFG_DATAPLANE_MODE="tun" ;;
+	esac
+	config_get CFG_TPROXY_PORT config tproxy_port "7893"
 	config_get CFG_TUN_DEV config tun_device "prism0"
 	config_get CFG_TUN_STACK config tun_stack "system"
 	config_get CFG_TUN_MTU config tun_mtu "1500"
@@ -196,6 +218,7 @@ load_uci_cfg() {
 	config_get CFG_BYPASS_CN config bypass_cn "1"
 	config_get CFG_BYPASS_QUIC config bypass_quic "0"
 	config_get CFG_CHN_URL config chnroute_url "https://proxy.seckv.com/https://raw.githubusercontent.com/mayaxcn/china-ip-list/master/chnroute.txt"
+	UCI_CFG_LOADED=1
 }
 
 safe_core_target_path() {
@@ -224,7 +247,7 @@ safe_profile_target_path() {
 }
 
 resolve_core_bin() {
-	load_uci_cfg
+	[ "${UCI_CFG_LOADED:-0}" = "1" ] || load_uci_cfg
 	local c
 	for c in "$CFG_CORE_PATH" "/etc/prism/core/mihomo" "/usr/bin/mihomo" "/usr/sbin/mihomo"; do
 		if [ -n "$c" ] && [ -x "$c" ]; then
@@ -235,15 +258,84 @@ resolve_core_bin() {
 	return 1
 }
 
-fetch_url() {
-	local url="$1" out="$2" ua="${3:-prism/1.0}"
-	if command -v curl >/dev/null 2>&1; then
-		curl --noproxy '*' --location --max-redirs 4 --fail --silent --show-error \
-			--connect-timeout 10 --max-time 90 -A "$ua" "$url" -o "$out"
-	elif command -v uclient-fetch >/dev/null 2>&1; then
-		uclient-fetch -q -T 60 -U "$ua" -O "$out" "$url"
+normalize_github_repo() {
+	local r="${1:-}" owner repo
+	r="$(printf '%s' "$r" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+	case "$r" in
+		https://github.com/*) r="${r#https://github.com/}" ;;
+		http://github.com/*) r="${r#http://github.com/}" ;;
+	esac
+	r="${r%.git}"
+	r="${r%/}"
+	case "$r" in
+		*/*/*|*..*|''|/*|*/) return 1 ;;
+		*/*) ;;
+		*) return 1 ;;
+	esac
+	owner="${r%%/*}"
+	repo="${r#*/}"
+	[ -n "$owner" ] && [ -n "$repo" ] || return 1
+	case "$owner" in ''|.|..|*[!A-Za-z0-9._-]*) return 1 ;; esac
+	case "$repo" in ''|.|..|*[!A-Za-z0-9._-]*) return 1 ;; esac
+	printf '%s/%s\n' "$owner" "$repo"
+	return 0
+}
+
+normalize_github_proxy() {
+	local p="${1:-}"
+	p="$(printf '%s' "$p" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+	p="${p%/}"
+	[ -n "$p" ] || return 0
+	case "$p" in
+		http://*|https://*) ;;
+		*) return 1 ;;
+	esac
+	case "$p" in
+		*[\'\"\\\$\`\;\&\|\<\>[[:space:]]]*) return 1 ;;
+	esac
+	printf '%s\n' "$p"
+	return 0
+}
+
+apply_github_proxy() {
+	local proxy="${1:-}" url="${2:-}"
+	[ -n "$url" ] || return 0
+	if [ -n "$proxy" ]; then
+		case "$url" in
+			"${proxy%/}/"*) printf '%s\n' "$url" ;;
+			*) printf '%s/%s\n' "${proxy%/}" "$url" ;;
+		esac
 	else
-		wget -q -T 60 -U "$ua" -O "$out" "$url"
+		printf '%s\n' "$url"
+	fi
+}
+
+fetch_url() {
+	local url="$1" out="$2" ua="${3:-prism/1.0}" max_time="${4:-90}"
+	local read_to="$max_time"
+	case "$read_to" in ''|*[!0-9]*) read_to=90 ;; esac
+	rm -f "$out"
+	if command -v curl >/dev/null 2>&1; then
+		if curl --noproxy '*' --location --max-redirs 10 --fail --silent --show-error \
+			--connect-timeout 15 --max-time "$read_to" -A "$ua" "$url" -o "$out"; then
+			return 0
+		fi
+		rm -f "$out"
+		return 1
+	elif command -v uclient-fetch >/dev/null 2>&1; then
+		[ "$read_to" -gt 60 ] && read_to=60
+		if uclient-fetch -q -T "$read_to" -U "$ua" -O "$out" "$url"; then
+			return 0
+		fi
+		rm -f "$out"
+		return 1
+	else
+		[ "$read_to" -gt 60 ] && read_to=60
+		if wget -q -T "$read_to" -U "$ua" -O "$out" "$url"; then
+			return 0
+		fi
+		rm -f "$out"
+		return 1
 	fi
 }
 
@@ -350,6 +442,19 @@ append_yaml_policy_item() {
 	printf '      - "%s"\n' "$(escape_yaml_dq "$v")" >> "$out"
 }
 
+append_yaml_direct_policy_item() {
+	local v="${1:-}" out="${2:-$YAML_OUT_TARGET}"
+	[ -n "$v" ] || return 0
+	case "$v" in
+		*'#'*) ;;
+		*://*) v="${v}#DIRECT" ;;
+		\[*) v="${v}#DIRECT" ;;
+		*:*:*) v="[${v}]#DIRECT" ;;
+		*) v="${v}#DIRECT" ;;
+	esac
+	printf '      - "%s"\n' "$(escape_yaml_dq "$v")" >> "$out"
+}
+
 append_custom_rule_item() {
 	local v
 	v="$(printf '%s' "${1:-}" | tr -d '\r\n')"
@@ -377,14 +482,22 @@ write_runtime_yaml_to() {
 	local ui_url="${gh_pfx}https://github.com/MetaCubeX/metacubexd/archive/refs/heads/gh-pages.zip"
 
 	local out="${dst_yaml}.next.$$"
+	local log_lvl="warning"
+	case "${CFG_LOG_LEVEL:-warning}" in
+		silent|error|warning|info|debug) log_lvl="$CFG_LOG_LEVEL" ;;
+	esac
+
 	local crules_file="$RUNTIME_DIR/custom_rules.frag.$$"
-	cat > "$out" <<EOF
-mixed-port: ${CFG_MIXED_PORT}
+	printf 'mixed-port: %s\n' "$CFG_MIXED_PORT" > "$out"
+	if [ "$CFG_DATAPLANE_MODE" = "hybrid" ]; then
+		printf 'tproxy-port: %s\n' "$CFG_TPROXY_PORT" >> "$out"
+	fi
+	cat >> "$out" <<EOF
 allow-lan: true
 bind-address: "*"
 mode: ${CFG_MODE}
 ipv6: ${bool_v6}
-log-level: info
+log-level: ${log_lvl}
 unified-delay: true
 tcp-concurrent: true
 routing-mark: ${CFG_ROUTING_MARK}
@@ -432,7 +545,7 @@ tun:
   gso-max-size: 65536
   auto-route: false
   auto-redirect: false
-  auto-detect-interface: true
+  auto-detect-interface: false
   strict-route: false
   inet4-address: [ 198.18.0.1/30 ]
 EOF
@@ -462,11 +575,14 @@ EOF
 
 	local dns_listen="0.0.0.0:${CFG_DNS_PORT}"
 	[ "$CFG_IPV6" = "1" ] && dns_listen=":${CFG_DNS_PORT}"
+	local bool_respect="true"
+	[ "$CFG_MODE" = "direct" ] && bool_respect="false"
 	cat >> "$out" <<EOF
 dns:
   enable: true
   ipv6: ${bool_v6}
   listen: "${dns_listen}"
+  respect-rules: ${bool_respect}
   enhanced-mode: fake-ip
   fake-ip-range: ${CFG_FAKE4:-198.18.0.0/15}
 EOF
@@ -494,20 +610,45 @@ EOF
 	local has_cndns="$YAML_LIST_CNT"
 	[ "$has_cndns" -gt 0 ] || printf '    - "223.5.5.5"\n    - "119.29.29.29"\n' >> "$out"
 
+	printf '  proxy-server-nameserver:\n' >> "$out"
+	if [ "$has_cndns" -gt 0 ]; then
+		config_list_foreach config cn_dns append_yaml_list_item "$out"
+	else
+		printf '    - "223.5.5.5"\n    - "119.29.29.29"\n' >> "$out"
+	fi
+
+	printf '  direct-nameserver:\n' >> "$out"
+	if [ "$has_cndns" -gt 0 ]; then
+		config_list_foreach config cn_dns append_yaml_list_item "$out"
+	else
+		printf '    - "223.5.5.5"\n    - "119.29.29.29"\n' >> "$out"
+	fi
+
 	printf '  nameserver:\n' >> "$out"
 	YAML_LIST_CNT=0
-	config_list_foreach config proxy_dns append_yaml_list_item "$out"
-	[ "$YAML_LIST_CNT" -gt 0 ] || printf '    - "https://1.1.1.1/dns-query"\n' >> "$out"
+	if [ "$CFG_MODE" = "direct" ]; then
+		config_list_foreach config cn_dns append_yaml_list_item "$out"
+		[ "$YAML_LIST_CNT" -gt 0 ] || printf '    - "223.5.5.5"\n    - "119.29.29.29"\n' >> "$out"
+	else
+		config_list_foreach config proxy_dns append_yaml_list_item "$out"
+		[ "$YAML_LIST_CNT" -gt 0 ] || printf '    - "https://1.1.1.1/dns-query"\n    - "tls://8.8.8.8:853"\n' >> "$out"
+	fi
 
+	printf '  nameserver-policy:\n' >> "$out"
+	printf '    "+.msftconnecttest.com,+.msftncsi.com,ntp.*.com,time.*.com":\n' >> "$out"
+	if [ "$has_cndns" -gt 0 ]; then
+		config_list_foreach config cn_dns append_yaml_direct_policy_item "$out"
+	else
+		printf '      - "223.5.5.5#DIRECT"\n      - "119.29.29.29#DIRECT"\n' >> "$out"
+	fi
 	if [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_MODE" != "global" ]; then
-		printf '  nameserver-policy:\n' >> "$out"
-		local pol_keys='"+.cn"'
-		[ "$has_geosite" -eq 1 ] && pol_keys='"+.cn,geosite:cn"'
+		local pol_keys='"+.cn,+.china"'
+		[ "$has_geosite" -eq 1 ] && pol_keys='"+.cn,+.china,geosite:cn"'
 		printf '    %s:\n' "$pol_keys" >> "$out"
 		if [ "$has_cndns" -gt 0 ]; then
-			config_list_foreach config cn_dns append_yaml_policy_item "$out"
+			config_list_foreach config cn_dns append_yaml_direct_policy_item "$out"
 		else
-			printf '      - "223.5.5.5"\n' >> "$out"
+			printf '      - "223.5.5.5#DIRECT"\n      - "119.29.29.29#DIRECT"\n' >> "$out"
 		fi
 	fi
 
@@ -531,7 +672,7 @@ EOF
 			    key == "tproxy-port" || key == "mixed-port" || key == "allow-lan" ||
 			    key == "bind-address" || key == "mode" || key == "ipv6" ||
 			    key == "log-level" || key == "unified-delay" || key == "tcp-concurrent" ||
-			    key == "routing-mark" || key == "external-controller" || key == "secret" ||
+			    key == "routing-mark" || key == "interface-name" || key == "external-controller" || key == "secret" ||
 			    key == "external-ui" || key == "external-ui-url" || key == "external-ui-name" ||
 			    key == "external-controller-cors" || key == "geox-url" ||
 			    key == "profile" || key == "tun" || key == "sniffer" || key == "dns") {
@@ -601,7 +742,7 @@ resolve_lan_devs() {
 }
 
 check_flowproxy_conflict() {
-	if nft list table inet flowproxy >/dev/null 2>&1; then
+	if nft_table_exists flowproxy; then
 		log_msg "error: conflict with active nftables table 'inet flowproxy'; refusing to hijack DNS/53"
 		return 1
 	fi
@@ -696,13 +837,16 @@ ensure_fw4_include_links() {
 }
 
 write_fw4_include_files() {
+	local eff_mode="${1:-$CFG_DATAPLANE_MODE}"
 	mkdir -p "$RUNTIME_DIR"
 	ensure_fw4_include_links
 	local tmp_in="${RUNTIME_DIR}/fw4-input.nft.tmp.$$"
 	local tmp_fwd="${RUNTIME_DIR}/fw4-forward.nft.tmp.$$"
 	local tmp_out="${RUNTIME_DIR}/fw4-output.nft.tmp.$$"
-	printf 'iifname "%s" accept comment "prism_tun_accept"\n' "$CFG_TUN_DEV" > "$tmp_in" && \
-		mv -f "$tmp_in" "${RUNTIME_DIR}/fw4-input.nft"
+	{
+		printf 'iifname "%s" accept comment "prism_tun_accept"\n' "$CFG_TUN_DEV"
+		[ "$eff_mode" = "hybrid" ] && printf 'meta mark %s accept comment "prism_tun_accept"\n' "$TPROXY_FWMARK_HEX"
+	} > "$tmp_in" && mv -f "$tmp_in" "${RUNTIME_DIR}/fw4-input.nft"
 	{
 		printf 'iifname "%s" tcp flags syn / syn,rst tcp option maxseg size set rt mtu comment "prism_tun_accept"\n' "$CFG_TUN_DEV"
 		printf 'oifname "%s" tcp flags syn / syn,rst tcp option maxseg size set rt mtu comment "prism_tun_accept"\n' "$CFG_TUN_DEV"
@@ -712,6 +856,108 @@ write_fw4_include_files() {
 	printf 'oifname "%s" accept comment "prism_tun_accept"\n' "$CFG_TUN_DEV" > "$tmp_out" && \
 		mv -f "$tmp_out" "${RUNTIME_DIR}/fw4-output.nft"
 	return 0
+}
+
+emit_prism_nft_file() {
+	local eff_mode="$1" out_file="$2"
+	{
+		printf 'table inet prism\ndelete table inet prism\n\ntable inet prism {\n'
+		printf '\tset local_v4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }\n\t}\n'
+		printf '\tset local_v6 {\n\t\ttype ipv6_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { ::/128, ::1/128, fe80::/10, fd00::/8, ff00::/8 }\n\t}\n'
+
+		if [ -n "$lan_ips" ]; then
+			printf '\tset bypass_lan4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { %s }\n\t}\n' "$lan_ips"
+		fi
+		if [ -n "$macs" ]; then
+			printf '\tset bypass_mac {\n\t\ttype ether_addr\n\t\telements = { %s }\n\t}\n' "$macs"
+		fi
+		if [ -n "$tcp_ports" ]; then
+			printf '\tset bypass_tcp_ports {\n\t\ttype inet_service\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { %s }\n\t}\n' "$tcp_ports"
+		fi
+		if [ -n "$udp_ports" ]; then
+			printf '\tset bypass_udp_ports {\n\t\ttype inet_service\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { %s }\n\t}\n' "$udp_ports"
+		fi
+
+		if [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_MODE" != "global" ] && [ -s "$CFG_STORAGE/cn_ipv4.txt" ]; then
+			printf '\tset cn_v4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = {\n'
+			awk '!/^[ \t]*(#|$)/ { gsub(/\r/, ""); printf "%s%s", n++ ? ", " : "\t\t\t", $1; if (n % 10 == 0) printf "\n\t\t\t" }' "$CFG_STORAGE/cn_ipv4.txt"
+			printf '\n\t\t}\n\t}\n'
+		fi
+
+		if [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_IPV6" = "1" ] && [ "$CFG_MODE" != "global" ] && [ -s "$CFG_STORAGE/cn_ipv6.txt" ]; then
+			printf '\tset cn_v6 {\n\t\ttype ipv6_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = {\n'
+			awk '!/^[ \t]*(#|$)/ { gsub(/\r/, ""); printf "%s%s", n++ ? ", " : "\t\t\t", $1; if (n % 8 == 0) printf "\n\t\t\t" }' "$CFG_STORAGE/cn_ipv6.txt"
+			printf '\n\t\t}\n\t}\n'
+		fi
+
+		printf '\tchain raw_prerouting {\n\t\ttype filter hook prerouting priority raw; policy accept;\n'
+		printf '\t\tiifname "%s" counter notrack\n\t}\n' "$CFG_TUN_DEV"
+		printf '\tchain raw_output {\n\t\ttype filter hook output priority raw; policy accept;\n'
+		printf '\t\toifname "%s" counter notrack\n\t}\n' "$CFG_TUN_DEV"
+
+		printf '\tchain prerouting {\n\t\ttype filter hook prerouting priority mangle; policy accept;\n'
+		printf '\t\tiifname != { %s } return\n' "$lan_set"
+		printf '\t\tmeta mark %s return\n' "$CFG_ROUTING_MARK"
+		printf '\t\tfib daddr type { local, broadcast, multicast, anycast } return\n'
+		[ "$CFG_MODE" = "direct" ] && printf '\t\treturn\n'
+		[ -n "$macs" ] && printf '\t\tether saddr @bypass_mac return\n'
+		[ -n "$lan_ips" ] && printf '\t\tip saddr @bypass_lan4 return\n'
+		[ -n "$tcp_ports" ] && printf '\t\ttcp sport @bypass_tcp_ports return\n\t\ttcp dport @bypass_tcp_ports return\n'
+		[ -n "$udp_ports" ] && printf '\t\tudp sport @bypass_udp_ports return\n\t\tudp dport @bypass_udp_ports return\n'
+		if [ "$eff_mode" = "hybrid" ]; then
+			printf '\t\tmeta l4proto tcp socket transparent 1 meta mark set %s accept\n' "$TPROXY_FWMARK_HEX"
+			printf '\t\tip daddr %s meta l4proto tcp tproxy ip to :%s meta mark set %s accept\n' "${CFG_FAKE4:-198.18.0.0/15}" "$CFG_TPROXY_PORT" "$TPROXY_FWMARK_HEX"
+			printf '\t\tip daddr %s return\n' "${CFG_FAKE4:-198.18.0.0/15}"
+			if [ "$CFG_IPV6" = "1" ] && [ -n "$CFG_FAKE6" ]; then
+				printf '\t\tip6 daddr %s meta l4proto tcp tproxy ip6 to :%s meta mark set %s accept\n' "$CFG_FAKE6" "$CFG_TPROXY_PORT" "$TPROXY_FWMARK_HEX"
+				printf '\t\tip6 daddr %s return\n' "$CFG_FAKE6"
+			fi
+		else
+			printf '\t\tip daddr %s return\n' "${CFG_FAKE4:-198.18.0.0/15}"
+			if [ "$CFG_IPV6" = "1" ] && [ -n "$CFG_FAKE6" ]; then
+				printf '\t\tip6 daddr %s return\n' "$CFG_FAKE6"
+			fi
+		fi
+		printf '\t\tip daddr @local_v4 return\n'
+		printf '\t\tip6 daddr @local_v6 return\n'
+		if [ "$CFG_IPV6" != "1" ]; then
+			printf '\t\tmeta nfproto ipv6 return\n'
+		fi
+		if [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_MODE" != "global" ]; then
+			[ -s "$CFG_STORAGE/cn_ipv4.txt" ] && printf '\t\tip daddr @cn_v4 return\n'
+			[ "$CFG_IPV6" = "1" ] && [ -s "$CFG_STORAGE/cn_ipv6.txt" ] && printf '\t\tip6 daddr @cn_v6 return\n'
+		fi
+		if [ "$eff_mode" = "hybrid" ]; then
+			printf '\t\tmeta nfproto ipv4 meta l4proto tcp tproxy ip to :%s meta mark set %s accept\n' "$CFG_TPROXY_PORT" "$TPROXY_FWMARK_HEX"
+			if [ "$CFG_IPV6" = "1" ]; then
+				printf '\t\tmeta nfproto ipv6 meta l4proto tcp tproxy ip6 to :%s meta mark set %s accept\n' "$CFG_TPROXY_PORT" "$TPROXY_FWMARK_HEX"
+			fi
+			printf '\t\tmeta l4proto { udp, icmp, ipv6-icmp } meta mark set %s\n' "$FWMARK_HEX"
+		else
+			printf '\t\tmeta l4proto { tcp, udp, icmp, ipv6-icmp } meta mark set %s\n' "$FWMARK_HEX"
+		fi
+		printf '\t}\n'
+
+		if [ "$CFG_DNS_HIJACK" = "1" ]; then
+			printf '\tchain dstnat {\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n'
+			printf '\t\tiifname != { %s } return\n' "$lan_set"
+			[ -n "$macs" ] && printf '\t\tether saddr @bypass_mac return\n'
+			[ -n "$lan_ips" ] && printf '\t\tip saddr @bypass_lan4 return\n'
+			if [ "$CFG_IPV6" != "1" ]; then
+				printf '\t\tmeta nfproto != ipv4 return\n'
+			fi
+			printf '\t\tudp dport 53 redirect to :%s\n' "$CFG_DNS_PORT"
+			printf '\t\ttcp dport 53 redirect to :%s\n' "$CFG_DNS_PORT"
+			printf '\t}\n'
+		fi
+
+		printf '\tchain forward {\n\t\ttype filter hook forward priority filter - 5; policy accept;\n'
+		printf '\t\tiifname "%s" tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n' "$CFG_TUN_DEV"
+		printf '\t\tiifname "%s" accept\n' "$CFG_TUN_DEV"
+		printf '\t\toifname "%s" tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n' "$CFG_TUN_DEV"
+		printf '\t\toifname "%s" accept\n' "$CFG_TUN_DEV"
+		printf '\t}\n}\n'
+	} > "$out_file"
 }
 
 remove_fw4_include_files() {
@@ -799,104 +1045,39 @@ build_and_apply_firewall() {
 		lan_set="${lan_set:+$lan_set, }\"$d\""
 	done
 
-	{
-		printf 'table inet prism\ndelete table inet prism\n\ntable inet prism {\n'
-		printf '\tset local_v4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }\n\t}\n'
-		printf '\tset local_v6 {\n\t\ttype ipv6_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { ::/128, ::1/128, fe80::/10, fd00::/8, ff00::/8 }\n\t}\n'
-
-		if [ -n "$lan_ips" ]; then
-			printf '\tset bypass_lan4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { %s }\n\t}\n' "$lan_ips"
-		fi
-		if [ -n "$macs" ]; then
-			printf '\tset bypass_mac {\n\t\ttype ether_addr\n\t\telements = { %s }\n\t}\n' "$macs"
-		fi
-		if [ -n "$tcp_ports" ]; then
-			printf '\tset bypass_tcp_ports {\n\t\ttype inet_service\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { %s }\n\t}\n' "$tcp_ports"
-		fi
-		if [ -n "$udp_ports" ]; then
-			printf '\tset bypass_udp_ports {\n\t\ttype inet_service\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { %s }\n\t}\n' "$udp_ports"
-		fi
-
-		if [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_MODE" != "global" ] && [ -s "$CFG_STORAGE/cn_ipv4.txt" ]; then
-			printf '\tset cn_v4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = {\n'
-			awk '!/^[ \t]*(#|$)/ { gsub(/\r/, ""); printf "%s%s", n++ ? ", " : "\t\t\t", $1; if (n % 10 == 0) printf "\n\t\t\t" }' "$CFG_STORAGE/cn_ipv4.txt"
-			printf '\n\t\t}\n\t}\n'
-		fi
-
-		if [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_IPV6" = "1" ] && [ "$CFG_MODE" != "global" ] && [ -s "$CFG_STORAGE/cn_ipv6.txt" ]; then
-			printf '\tset cn_v6 {\n\t\ttype ipv6_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = {\n'
-			awk '!/^[ \t]*(#|$)/ { gsub(/\r/, ""); printf "%s%s", n++ ? ", " : "\t\t\t", $1; if (n % 8 == 0) printf "\n\t\t\t" }' "$CFG_STORAGE/cn_ipv6.txt"
-			printf '\n\t\t}\n\t}\n'
-		fi
-
-		printf '\tchain raw_prerouting {\n\t\ttype filter hook prerouting priority raw; policy accept;\n'
-		printf '\t\tiifname "%s" counter notrack\n\t}\n' "$CFG_TUN_DEV"
-		printf '\tchain raw_output {\n\t\ttype filter hook output priority raw; policy accept;\n'
-		printf '\t\toifname "%s" counter notrack\n\t}\n' "$CFG_TUN_DEV"
-
-		printf '\tchain prerouting {\n\t\ttype filter hook prerouting priority mangle; policy accept;\n'
-		printf '\t\tiifname != { %s } return\n' "$lan_set"
-		printf '\t\tmeta mark %s return\n' "$CFG_ROUTING_MARK"
-		printf '\t\tfib daddr type { local, broadcast, multicast, anycast } return\n'
-		[ "$CFG_MODE" = "direct" ] && printf '\t\treturn\n'
-		[ -n "$macs" ] && printf '\t\tether saddr @bypass_mac return\n'
-		[ -n "$lan_ips" ] && printf '\t\tip saddr @bypass_lan4 return\n'
-		[ -n "$tcp_ports" ] && printf '\t\ttcp sport @bypass_tcp_ports return\n\t\ttcp dport @bypass_tcp_ports return\n'
-		[ -n "$udp_ports" ] && printf '\t\tudp sport @bypass_udp_ports return\n\t\tudp dport @bypass_udp_ports return\n'
-		printf '\t\tip daddr %s return\n' "${CFG_FAKE4:-198.18.0.0/15}"
-		if [ "$CFG_IPV6" = "1" ] && [ -n "$CFG_FAKE6" ]; then
-			printf '\t\tip6 daddr %s return\n' "$CFG_FAKE6"
-		fi
-		printf '\t\tip daddr @local_v4 return\n'
-		printf '\t\tip6 daddr @local_v6 return\n'
-		if [ "$CFG_IPV6" != "1" ]; then
-			printf '\t\tmeta nfproto ipv6 return\n'
-		fi
-		if [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_MODE" != "global" ]; then
-			[ -s "$CFG_STORAGE/cn_ipv4.txt" ] && printf '\t\tip daddr @cn_v4 return\n'
-			[ "$CFG_IPV6" = "1" ] && [ -s "$CFG_STORAGE/cn_ipv6.txt" ] && printf '\t\tip6 daddr @cn_v6 return\n'
-		fi
-		printf '\t\tmeta l4proto { tcp, udp, icmp, ipv6-icmp } meta mark set %s\n' "$FWMARK_HEX"
-		printf '\t}\n'
-
-		if [ "$CFG_DNS_HIJACK" = "1" ]; then
-			printf '\tchain dstnat {\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n'
-			printf '\t\tiifname != { %s } return\n' "$lan_set"
-			[ -n "$macs" ] && printf '\t\tether saddr @bypass_mac return\n'
-			[ -n "$lan_ips" ] && printf '\t\tip saddr @bypass_lan4 return\n'
-			if [ "$CFG_IPV6" != "1" ]; then
-				printf '\t\tmeta nfproto != ipv4 return\n'
-			fi
-			printf '\t\tudp dport 53 redirect to :%s\n' "$CFG_DNS_PORT"
-			printf '\t\ttcp dport 53 redirect to :%s\n' "$CFG_DNS_PORT"
-			printf '\t}\n'
-		fi
-
-		printf '\tchain forward {\n\t\ttype filter hook forward priority filter - 5; policy accept;\n'
-		printf '\t\tiifname "%s" tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n' "$CFG_TUN_DEV"
-		printf '\t\tiifname "%s" accept\n' "$CFG_TUN_DEV"
-		printf '\t\toifname "%s" tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n' "$CFG_TUN_DEV"
-		printf '\t\toifname "%s" accept\n' "$CFG_TUN_DEV"
-		printf '\t}\n}\n'
-	} > "$nft_file"
+	local eff_mode="$CFG_DATAPLANE_MODE"
+	emit_prism_nft_file "$eff_mode" "$nft_file"
 
 	local nft_err
 	if ! nft_err="$(nft -c -f "$nft_file" 2>&1)"; then
-		set_last_error "nftables check failed: $(printf '%s' "$nft_err" | head -n 3 | tr '\n' ' ')"
-		return 1
+		if [ "$eff_mode" = "hybrid" ]; then
+			log_msg "warn: hybrid TPROXY nftables check failed ($(printf '%s' "$nft_err" | head -n 1)), falling back to tun mode"
+			eff_mode="tun"
+			emit_prism_nft_file "$eff_mode" "$nft_file"
+			if ! nft_err="$(nft -c -f "$nft_file" 2>&1)"; then
+				set_last_error "nftables check failed: $(printf '%s' "$nft_err" | head -n 3 | tr '\n' ' ')"
+				return 1
+			fi
+		else
+			set_last_error "nftables check failed: $(printf '%s' "$nft_err" | head -n 3 | tr '\n' ' ')"
+			return 1
+		fi
 	fi
 	if ! nft_err="$(nft -f "$nft_file" 2>&1)"; then
 		set_last_error "nftables apply failed: $(printf '%s' "$nft_err" | head -n 3 | tr '\n' ' ')"
 		return 1
 	fi
 
-	write_fw4_include_files
+	write_fw4_include_files "$eff_mode"
 	cleanup_fw4_rules
 	if nft list chain inet fw4 input >/dev/null 2>&1; then
-		if ! nft_err="$(nft -f - 2>&1 <<EOF
-insert rule inet fw4 input iifname "${CFG_TUN_DEV}" accept comment "prism_tun_accept"
-EOF
-)"; then
+		local fw4_in_rules
+		fw4_in_rules="$(printf 'insert rule inet fw4 input iifname "%s" accept comment "prism_tun_accept"' "$CFG_TUN_DEV")"
+		if [ "$eff_mode" = "hybrid" ]; then
+			fw4_in_rules="${fw4_in_rules}
+$(printf 'insert rule inet fw4 input meta mark %s accept comment "prism_tun_accept"' "$TPROXY_FWMARK_HEX")"
+		fi
+		if ! nft_err="$(printf '%b\n' "$fw4_in_rules" | nft -f - 2>&1)"; then
 			set_last_error "fw4 input inject failed: $(printf '%s' "$nft_err" | head -n 2 | tr '\n' ' ')"
 			return 1
 		fi
@@ -937,6 +1118,10 @@ EOF
 	fi
 
 	ip link set "$CFG_TUN_DEV" up mtu "$CFG_TUN_MTU" 2>/dev/null || true
+	sysctl -w "net.ipv4.conf.${CFG_TUN_DEV}.rp_filter=0" >/dev/null 2>&1 || true
+	if [ "$(cat /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || echo 0)" = "1" ]; then
+		sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null 2>&1 || true
+	fi
 	ip route replace "${CFG_FAKE4:-198.18.0.0/15}" dev "$CFG_TUN_DEV" 2>/dev/null || true
 	while ip rule del pref "$RT_PREF" 2>/dev/null; do :; done
 	ip rule add fwmark "${FWMARK_HEX}/${FWMARK_MASK}" lookup "$RT_TABLE" pref "$RT_PREF"
@@ -951,13 +1136,54 @@ EOF
 		ip -6 route flush table "$RT_TABLE" 2>/dev/null || true
 	fi
 
+	while ip rule del pref "$TPROXY_RT_PREF" 2>/dev/null; do :; done
+	while ip -6 rule del pref "$TPROXY_RT_PREF" 2>/dev/null; do :; done
+	if [ "$eff_mode" = "hybrid" ]; then
+		ip rule add fwmark "${TPROXY_FWMARK_HEX}/${FWMARK_MASK}" lookup "$TPROXY_RT_TABLE" pref "$TPROXY_RT_PREF"
+		ip route replace local 0.0.0.0/0 dev lo table "$TPROXY_RT_TABLE"
+		if [ "$CFG_IPV6" = "1" ]; then
+			ip -6 rule add fwmark "${TPROXY_FWMARK_HEX}/${FWMARK_MASK}" lookup "$TPROXY_RT_TABLE" pref "$TPROXY_RT_PREF"
+			ip -6 route replace local ::/0 dev lo table "$TPROXY_RT_TABLE" 2>/dev/null || true
+		else
+			ip -6 route flush table "$TPROXY_RT_TABLE" 2>/dev/null || true
+		fi
+	else
+		ip route flush table "$TPROXY_RT_TABLE" 2>/dev/null || true
+		ip -6 route flush table "$TPROXY_RT_TABLE" 2>/dev/null || true
+	fi
+
 	{
 		printf 'tun=%s\n' "$CFG_TUN_DEV"
 		printf 'fake4=%s\n' "${CFG_FAKE4:-198.18.0.0/15}"
 		printf 'fake6=%s\n' "${CFG_FAKE6:-}"
+		printf 'dataplane=%s\n' "$eff_mode"
 	} > "$APPLIED_STATE_FILE"
 
 	if [ "$CFG_NPU" = "1" ]; then
+		local eff_npu_ports="$npu_ports"
+		if [ "$eff_mode" = "hybrid" ]; then
+			# In hybrid mode, bypass all TCP from NPU direct-TUN so TCP flows hit
+			# nftables TPROXY -> Mihomo *net.TCPConn -> Linux splice(2) zero-copy,
+			# while UDP/QUIC Fake-IP continues using NPU direct-TUN.
+			local hp="tcp:1-65535" hcnt=1 htok IFS_OLD="$IFS"
+			IFS=','
+			for htok in $npu_ports; do
+				case "$htok" in
+					''|tcp:*) continue ;;
+					udp:*) ;;
+					*) htok="udp:$htok" ;;
+				esac
+				case ",$hp," in
+					*,"$htok",*) continue ;;
+				esac
+				if [ "$hcnt" -lt 16 ]; then
+					hp="${hp},${htok}"
+					hcnt=$((hcnt + 1))
+				fi
+			done
+			IFS="$IFS_OLD"
+			eff_npu_ports="$hp"
+		fi
 		local lan_arg="" npu_cmd=""
 		case "$primary_lan" in
 			''|*[!A-Za-z0-9._-]*) ;;
@@ -965,18 +1191,20 @@ EOF
 		esac
 		npu_cmd="$(printf 'enable=1 auto=1 route=1 dev=%s%s fakeip4=%s fakeip6=%s bypass_ports=%s bypass_ips=%s' \
 			"$CFG_TUN_DEV" "$lan_arg" "${CFG_FAKE4:-198.18.0.0/15}" "${CFG_FAKE6:-fc00::/18}" \
-			"${npu_ports:-none}" "${npu_ips:-none}")"
+			"${eff_npu_ports:-none}" "${npu_ips:-none}")"
 		if [ "${#npu_cmd}" -gt 500 ]; then
 			npu_cmd="$(printf 'enable=1 auto=1 route=1 dev=%s%s fakeip4=%s fakeip6=%s bypass_ports=%s bypass_ips=none' \
 				"$CFG_TUN_DEV" "$lan_arg" "${CFG_FAKE4:-198.18.0.0/15}" "${CFG_FAKE6:-fc00::/18}" \
-				"${npu_ports:-none}")"
+				"${eff_npu_ports:-none}")"
 		fi
 		if [ "${#npu_cmd}" -gt 500 ]; then
-			npu_cmd="$(printf 'enable=1 auto=1 route=1 dev=%s%s fakeip4=%s fakeip6=%s bypass_ports=none bypass_ips=none' \
-				"$CFG_TUN_DEV" "$lan_arg" "${CFG_FAKE4:-198.18.0.0/15}" "${CFG_FAKE6:-fc00::/18}")"
+			local fb_ports="none"
+			[ "$eff_mode" = "hybrid" ] && fb_ports="tcp:1-65535"
+			npu_cmd="$(printf 'enable=1 auto=1 route=1 dev=%s%s fakeip4=%s fakeip6=%s bypass_ports=%s bypass_ips=none' \
+				"$CFG_TUN_DEV" "$lan_arg" "${CFG_FAKE4:-198.18.0.0/15}" "${CFG_FAKE6:-fc00::/18}" "$fb_ports")"
 		fi
 		if npu_tun_write "$npu_cmd"; then
-			log_msg "NPU direct-TUN offload armed on $CFG_TUN_DEV"
+			log_msg "NPU direct-TUN offload armed on $CFG_TUN_DEV (mode=$eff_mode)"
 		else
 			log_msg "warn: failed to arm NPU direct-TUN offload on $CFG_TUN_DEV"
 		fi
@@ -985,7 +1213,7 @@ EOF
 	fi
 
 	clear_last_error
-	log_msg "dataplane active: tun=$CFG_TUN_DEV stack=$CFG_TUN_STACK fw4=ok npu=$CFG_NPU"
+	log_msg "dataplane active: mode=$eff_mode tun=$CFG_TUN_DEV stack=$CFG_TUN_STACK fw4=ok npu=$CFG_NPU"
 	sync_sub_cron auto
 	return 0
 }
@@ -1009,12 +1237,16 @@ teardown_dataplane() {
 	ip route del "${CFG_FAKE4:-198.18.0.0/15}" dev "$CFG_TUN_DEV" 2>/dev/null || true
 	while ip rule del pref "$RT_PREF" 2>/dev/null; do :; done
 	ip route flush table "$RT_TABLE" 2>/dev/null || true
+	while ip rule del pref "$TPROXY_RT_PREF" 2>/dev/null; do :; done
+	ip route flush table "$TPROXY_RT_TABLE" 2>/dev/null || true
 
 	if [ -n "$CFG_FAKE6" ]; then
 		ip -6 route del "$CFG_FAKE6" dev "$CFG_TUN_DEV" 2>/dev/null || true
 	fi
 	while ip -6 rule del pref "$RT_PREF" 2>/dev/null; do :; done
 	ip -6 route flush table "$RT_TABLE" 2>/dev/null || true
+	while ip -6 rule del pref "$TPROXY_RT_PREF" 2>/dev/null; do :; done
+	ip -6 route flush table "$TPROXY_RT_TABLE" 2>/dev/null || true
 
 	npu_tun_write "enable=0 bypass_ports=none bypass_ips=none" || true
 	sync_sub_cron disable
@@ -1042,10 +1274,11 @@ cmd_post_up() {
 	mkdir -p /var/lock "$RUNTIME_DIR"
 	exec 9>"$POSTUP_LOCK_FILE" && flock -n 9 || exit 0
 	load_uci_cfg
-	local i=0 pid="" idx1="" idx2=""
+	local i=0 pid="" idx1="" idx2="" seen_pid=0 fw_tries=0
 	log_msg "post-up: waiting for TUN interface $CFG_TUN_DEV"
 	while [ "$i" -lt 120 ]; do
 		pid="$(pgrep -f "$RUNTIME_DIR/config.yaml" 2>/dev/null | head -n 1 || true)"
+		[ -n "$pid" ] && seen_pid=1
 		if [ -n "$pid" ] && [ -r "/sys/class/net/$CFG_TUN_DEV/ifindex" ]; then
 			idx1="$(cat "/sys/class/net/$CFG_TUN_DEV/ifindex" 2>/dev/null || true)"
 			if [ "$i" -eq 0 ]; then
@@ -1060,10 +1293,13 @@ cmd_post_up() {
 					flush_reserved_mem >/dev/null 2>&1 || true
 					return 0
 				fi
-				return 1
+				fw_tries=$((fw_tries + 1))
+				if [ "$fw_tries" -ge 3 ]; then
+					return 1
+				fi
 			fi
 		fi
-		if [ $((i % 10)) -eq 5 ] && [ -z "$pid" ]; then
+		if [ -z "$pid" ] && { { [ "$seen_pid" -eq 1 ] && [ $((i % 10)) -eq 5 ]; } || [ "$i" -ge 20 ]; }; then
 			set_last_error "mihomo core exited before creating $CFG_TUN_DEV (check logs for YAML/GeoIP/TUN error)"
 			return 1
 		fi
@@ -1280,9 +1516,171 @@ cmd_update_geodata() {
 	return 0
 }
 
+decompress_gzip() {
+	local src="$1" dst="$2"
+	local err_file="${dst}.gzerr" err_msg=""
+	DECOMPRESS_ERR=""
+	rm -f "$dst" "$err_file"
+	if command -v gzip >/dev/null 2>&1; then
+		if gzip -dc < "$src" > "$dst" 2>"$err_file" && [ -s "$dst" ]; then
+			rm -f "$err_file"
+			return 0
+		fi
+		err_msg="$(tr '\r\n' ' ' < "$err_file" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g;s/^ //;s/ $//' || true)"
+		rm -f "$dst" "$err_file"
+	fi
+	if command -v gunzip >/dev/null 2>&1; then
+		if gunzip -c < "$src" > "$dst" 2>"$err_file" && [ -s "$dst" ]; then
+			rm -f "$err_file"
+			return 0
+		fi
+		[ -n "$err_msg" ] || err_msg="$(tr '\r\n' ' ' < "$err_file" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g;s/^ //;s/ $//' || true)"
+		rm -f "$dst" "$err_file"
+	fi
+	if command -v zcat >/dev/null 2>&1; then
+		if zcat < "$src" > "$dst" 2>"$err_file" && [ -s "$dst" ]; then
+			rm -f "$err_file"
+			return 0
+		fi
+		[ -n "$err_msg" ] || err_msg="$(tr '\r\n' ' ' < "$err_file" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g;s/^ //;s/ $//' || true)"
+		rm -f "$dst" "$err_file"
+	fi
+	DECOMPRESS_ERR="${err_msg:-no working gzip/gunzip/zcat or corrupted stream}"
+	return 1
+}
+
+find_elf_in_dir() {
+	local dir="$1" f f_magic
+	find "$dir" -type f 2>/dev/null | while IFS= read -r f; do
+		if command -v hexdump >/dev/null 2>&1; then
+			f_magic="$(hexdump -v -n 4 -e '1/1 "%02x"' "$f" 2>/dev/null || true)"
+			if [ "$f_magic" = "7f454c46" ]; then
+				printf '%s\n' "$f"
+				return 0
+			fi
+		else
+			printf '%s\n' "$f"
+			return 0
+		fi
+	done
+}
+
+extract_core_archive() {
+	local src_file="$1" work_dir="$2"
+	local magic8="" magic4="" inner_magic="" cand_bin="" head_txt=""
+	EXTRACT_CORE_BIN=""
+	EXTRACT_CORE_ERR=""
+
+	if [ ! -s "$src_file" ]; then
+		EXTRACT_CORE_ERR="archive file is empty"
+		return 1
+	fi
+
+	mkdir -p "$work_dir"
+	if command -v hexdump >/dev/null 2>&1; then
+		magic8="$(hexdump -v -n 4 -e '1/1 "%02x"' "$src_file" 2>/dev/null || true)"
+	fi
+	magic4="$(printf '%s' "$magic8" | cut -c1-4)"
+
+	if [ "$magic4" = "1f8b" ]; then
+		local gunzip_out="$work_dir/decompressed.bin"
+		if ! decompress_gzip "$src_file" "$gunzip_out"; then
+			rm -f "$src_file" "$gunzip_out"
+			EXTRACT_CORE_ERR="gzip decompression failed (${DECOMPRESS_ERR:-corrupted .gz archive or insufficient space})"
+			return 1
+		fi
+		rm -f "$src_file"
+		if command -v hexdump >/dev/null 2>&1; then
+			inner_magic="$(hexdump -v -n 4 -e '1/1 "%02x"' "$gunzip_out" 2>/dev/null || true)"
+		fi
+		if [ "$inner_magic" = "7f454c46" ]; then
+			EXTRACT_CORE_BIN="$gunzip_out"
+			return 0
+		fi
+		if tar -tf "$gunzip_out" >/dev/null 2>&1; then
+			mkdir -p "$work_dir/tar_ext"
+			if ! tar -xf "$gunzip_out" -C "$work_dir/tar_ext" 2>/dev/null; then
+				rm -f "$gunzip_out"
+				EXTRACT_CORE_ERR="tar archive extraction failed"
+				return 1
+			fi
+			rm -f "$gunzip_out"
+			cand_bin="$(find_elf_in_dir "$work_dir/tar_ext" | head -n 1 || true)"
+			if [ -z "$cand_bin" ]; then
+				EXTRACT_CORE_ERR="no Linux ELF executable found inside .tar.gz archive"
+				return 1
+			fi
+			EXTRACT_CORE_BIN="$cand_bin"
+			return 0
+		fi
+		EXTRACT_CORE_BIN="$gunzip_out"
+		return 0
+	elif [ "$magic8" = "7f454c46" ]; then
+		if ! mv -f "$src_file" "$work_dir/raw.bin" 2>/dev/null; then
+			if ! cp -f "$src_file" "$work_dir/raw.bin" 2>/dev/null; then
+				EXTRACT_CORE_ERR="failed to stage raw ELF binary into $work_dir (storage full)"
+				return 1
+			fi
+			rm -f "$src_file"
+		fi
+		EXTRACT_CORE_BIN="$work_dir/raw.bin"
+		return 0
+	elif [ "$magic8" = "504b0304" ]; then
+		if ! command -v unzip >/dev/null 2>&1; then
+			rm -f "$src_file"
+			EXTRACT_CORE_ERR="unzip is not installed on router; please use raw binary or .gz/.tar.gz instead"
+			return 1
+		fi
+		mkdir -p "$work_dir/zip_ext"
+		if ! unzip -qo "$src_file" -d "$work_dir/zip_ext" 2>/dev/null; then
+			rm -f "$src_file"
+			EXTRACT_CORE_ERR="zip archive extraction failed"
+			return 1
+		fi
+		rm -f "$src_file"
+		cand_bin="$(find_elf_in_dir "$work_dir/zip_ext" | head -n 1 || true)"
+		if [ -z "$cand_bin" ]; then
+			EXTRACT_CORE_ERR="no Linux ELF executable found inside .zip archive"
+			return 1
+		fi
+		EXTRACT_CORE_BIN="$cand_bin"
+		return 0
+	elif tar -tf "$src_file" >/dev/null 2>&1; then
+		mkdir -p "$work_dir/tar_ext"
+		if ! tar -xf "$src_file" -C "$work_dir/tar_ext" 2>/dev/null; then
+			rm -f "$src_file"
+			EXTRACT_CORE_ERR="tar archive extraction failed"
+			return 1
+		fi
+		rm -f "$src_file"
+		cand_bin="$(find_elf_in_dir "$work_dir/tar_ext" | head -n 1 || true)"
+		if [ -z "$cand_bin" ]; then
+			EXTRACT_CORE_ERR="no Linux ELF executable found inside tar archive"
+			return 1
+		fi
+		EXTRACT_CORE_BIN="$cand_bin"
+		return 0
+	else
+		head_txt="$(head -c 64 "$src_file" 2>/dev/null | tr -cd '[:print:]' || true)"
+		case "$head_txt" in
+			*'<html'*|*'<HTML'*|*'<!doc'*|*'<!DOC'*|*'Not Found'*|*'rate limit'*|*'error code:'*)
+				rm -f "$src_file"
+				EXTRACT_CORE_ERR="received HTML/text error page instead of core archive (check GitHub repo or proxy)"
+				return 1
+				;;
+		esac
+		if ! mv -f "$src_file" "$work_dir/raw.bin" 2>/dev/null; then
+			cp -f "$src_file" "$work_dir/raw.bin" 2>/dev/null || true
+			rm -f "$src_file"
+		fi
+		EXTRACT_CORE_BIN="$work_dir/raw.bin"
+		return 0
+	fi
+}
+
 verify_and_stage_core_elf() {
-	local cand_bin="$1" target_bin="$2"
-	local hdr20 magic8 cls_end arch_le target_dir avail_kb exist_kb need_kb stage_bin ver_line
+	local cand_bin="$1" target_bin="$2" move_in_place="${3:-0}"
+	local hdr20 magic8 cls_end arch_le target_dir avail_kb exist_kb need_kb stage_bin ver_out ver_line
 
 	if [ ! -s "$cand_bin" ]; then
 		STAGE_CORE_ERR="extracted core file is empty"
@@ -1307,33 +1705,42 @@ verify_and_stage_core_elf() {
 	target_dir="$(dirname "$target_bin")"
 	mkdir -p "$target_dir"
 
-	need_kb=$(( ($(file_size_bytes "$cand_bin") + 1023) / 1024 ))
-	exist_kb=0
-	if [ -f "$target_bin" ]; then
-		exist_kb=$(( $(file_size_bytes "$target_bin") / 1024 ))
-	fi
-	avail_kb="$(df -Pk "$target_dir" 2>/dev/null | awk 'NR==2 { print $4 }' || true)"
-	case "$avail_kb" in
-		''|*[!0-9]*) ;;
-		*)
-			if [ $((avail_kb + exist_kb)) -lt $((need_kb + 512)) ]; then
-				STAGE_CORE_ERR="insufficient storage space in $target_dir (need ${need_kb} KiB, free ${avail_kb} KiB; consider /tmp/mihomo for small flash)"
-				return 1
-			fi
-			;;
-	esac
-
 	stage_bin="${target_dir}/.prism_core.stage.$$"
-	if ! cp -f "$cand_bin" "$stage_bin" 2>/dev/null; then
-		rm -f "$stage_bin"
-		STAGE_CORE_ERR="failed to write core binary to $target_dir (storage full or read-only)"
-		return 1
+	if [ "$move_in_place" = "1" ] && mv -f "$cand_bin" "$stage_bin" 2>/dev/null; then
+		:
+	else
+		need_kb=$(( ($(file_size_bytes "$cand_bin") + 1023) / 1024 ))
+		exist_kb=0
+		if [ -f "$target_bin" ]; then
+			exist_kb=$(( $(file_size_bytes "$target_bin") / 1024 ))
+		fi
+		avail_kb="$(df -Pk "$target_dir" 2>/dev/null | awk 'NR==2 { print $4 }' || true)"
+		case "$avail_kb" in
+			''|*[!0-9]*) ;;
+			*)
+				if [ $((avail_kb + exist_kb)) -lt $((need_kb + 512)) ]; then
+					STAGE_CORE_ERR="insufficient storage space in $target_dir (need ${need_kb} KiB, free ${avail_kb} KiB; consider /tmp/mihomo for small flash)"
+					return 1
+				fi
+				;;
+		esac
+		if ! cp -f "$cand_bin" "$stage_bin" 2>/dev/null; then
+			rm -f "$stage_bin"
+			STAGE_CORE_ERR="failed to write core binary to $target_dir (storage full or read-only)"
+			return 1
+		fi
 	fi
 	chmod 0755 "$stage_bin"
-	ver_line="$(MIHOMO_NO_HW_SEC=1 "$stage_bin" -v 2>/dev/null | head -n 1 || true)"
-	if [ -z "$ver_line" ]; then
+	if ! ver_out="$(MIHOMO_NO_HW_SEC=1 "$stage_bin" -v 2>&1)"; then
 		rm -f "$stage_bin"
 		STAGE_CORE_ERR="core executable self-test (-v) failed on this router"
+		return 1
+	fi
+	ver_line="$(printf '%s\n' "$ver_out" | grep -E '^(Mihomo|Clash)' | head -n 1 || true)"
+	[ -n "$ver_line" ] || ver_line="$(printf '%s\n' "$ver_out" | head -n 1 || true)"
+	if [ -z "$ver_line" ]; then
+		rm -f "$stage_bin"
+		STAGE_CORE_ERR="core executable self-test (-v) produced empty output"
 		return 1
 	fi
 	if ! mv -f "$stage_bin" "$target_bin" 2>/dev/null; then
@@ -1350,7 +1757,7 @@ cmd_install_core() {
 	load_uci_cfg
 	mkdir -p "$RUNTIME_DIR"
 	local src_file="${1:-}" orig_name="${2:-}" restart_flag="${3:-0}"
-	local target_bin="" work_dir="$RUNTIME_DIR/core_upload.$$" cand_bin="" magic4 magic8 restarted=0
+	local target_bin="" target_dir="" work_dir="" restarted=0
 
 	if [ -z "$src_file" ] || [ ! -f "$src_file" ]; then
 		json_error "uploaded file not found (/tmp/prism_core_upload.bin)"
@@ -1374,87 +1781,21 @@ cmd_install_core() {
 		return 1
 	fi
 
-	mkdir -p "$work_dir"
-	magic8=""
-	if command -v hexdump >/dev/null 2>&1; then
-		magic8="$(hexdump -v -n 4 -e '1/1 "%02x"' "$src_file" 2>/dev/null || true)"
-	fi
-	magic4="$(printf '%s' "$magic8" | cut -c1-4)"
-
-	if [ "$magic4" = "1f8b" ]; then
-		local gunzip_out="$work_dir/decompressed.bin"
-		if ! gzip -dc "$src_file" > "$gunzip_out" 2>/dev/null; then
-			rm -rf "$src_file" "$work_dir"
-			json_error "gzip decompression failed (corrupted .gz/.tar.gz archive)"
-			return 1
-		fi
-		rm -f "$src_file"
-		local inner_magic=""
-		if command -v hexdump >/dev/null 2>&1; then
-			inner_magic="$(hexdump -v -n 4 -e '1/1 "%02x"' "$gunzip_out" 2>/dev/null || true)"
-		fi
-		if [ "$inner_magic" != "7f454c46" ] && tar -tf "$gunzip_out" >/dev/null 2>&1; then
-			mkdir -p "$work_dir/tar_ext"
-			if ! tar -xf "$gunzip_out" -C "$work_dir/tar_ext" 2>/dev/null; then
-				rm -rf "$work_dir"
-				json_error "tar archive extraction failed"
-				return 1
-			fi
-			rm -f "$gunzip_out"
-			cand_bin="$(find "$work_dir/tar_ext" -type f 2>/dev/null | head -n 1 || true)"
-			local f f_magic
-			for f in $(find "$work_dir/tar_ext" -type f 2>/dev/null); do
-				f_magic="$(hexdump -v -n 4 -e '1/1 "%02x"' "$f" 2>/dev/null || true)"
-				if [ "$f_magic" = "7f454c46" ]; then
-					cand_bin="$f"
-					break
-				fi
-			done
-		else
-			cand_bin="$gunzip_out"
-		fi
-	elif [ "$magic8" = "504b0304" ]; then
-		if ! command -v unzip >/dev/null 2>&1; then
-			rm -rf "$src_file" "$work_dir"
-			json_error "unzip is not installed on router; please upload raw binary or .gz/.tar.gz instead"
-			return 1
-		fi
-		mkdir -p "$work_dir/zip_ext"
-		if ! unzip -qo "$src_file" -d "$work_dir/zip_ext" 2>/dev/null; then
-			rm -rf "$src_file" "$work_dir"
-			json_error "zip archive extraction failed"
-			return 1
-		fi
-		rm -f "$src_file"
-		local f f_magic
-		for f in $(find "$work_dir/zip_ext" -type f 2>/dev/null); do
-			f_magic="$(hexdump -v -n 4 -e '1/1 "%02x"' "$f" 2>/dev/null || true)"
-			if [ "$f_magic" = "7f454c46" ]; then
-				cand_bin="$f"
-				break
-			fi
-		done
-	elif tar -tf "$src_file" >/dev/null 2>&1 && [ "$magic8" != "7f454c46" ]; then
-		mkdir -p "$work_dir/tar_ext"
-		tar -xf "$src_file" -C "$work_dir/tar_ext" 2>/dev/null || true
-		rm -f "$src_file"
-		local f f_magic
-		for f in $(find "$work_dir/tar_ext" -type f 2>/dev/null); do
-			f_magic="$(hexdump -v -n 4 -e '1/1 "%02x"' "$f" 2>/dev/null || true)"
-			if [ "$f_magic" = "7f454c46" ]; then
-				cand_bin="$f"
-				break
-			fi
-		done
-	else
-		cand_bin="$work_dir/raw.bin"
-		mv -f "$src_file" "$cand_bin"
+	target_dir="$(dirname "$target_bin")"
+	mkdir -p "$target_dir"
+	work_dir="${target_dir}/.prism_core_work.$$"
+	EXTRACT_CORE_BIN=""
+	EXTRACT_CORE_ERR=""
+	if ! extract_core_archive "$src_file" "$work_dir"; then
+		rm -rf "$src_file" "$work_dir"
+		json_error "${EXTRACT_CORE_ERR:-failed to extract uploaded core archive}"
+		return 1
 	fi
 
 	rm -f "$src_file"
 	STAGE_CORE_ERR=""
 	STAGE_CORE_VER=""
-	if [ -z "$cand_bin" ] || ! verify_and_stage_core_elf "$cand_bin" "$target_bin"; then
+	if [ -z "$EXTRACT_CORE_BIN" ] || ! verify_and_stage_core_elf "$EXTRACT_CORE_BIN" "$target_bin" 1; then
 		rm -rf "$work_dir"
 		json_error "${STAGE_CORE_ERR:-no valid Linux arm64 ELF executable found in uploaded file}"
 		return 1
@@ -1486,135 +1827,474 @@ cmd_install_core() {
 	return 0
 }
 
+pick_arm64_asset_url() {
+	local urls="$1" u=""
+	u="$(printf '%s\n' "$urls" | grep -E 'linux-arm64.*\.gz$' | grep -v '\.tar\.gz$' | grep -v 'compatible' | head -n 1 || true)"
+	[ -n "$u" ] || u="$(printf '%s\n' "$urls" | grep -E 'linux-arm64.*\.tar\.gz$' | grep -v 'compatible' | head -n 1 || true)"
+	[ -n "$u" ] || u="$(printf '%s\n' "$urls" | grep -E 'linux-arm64.*\.(gz|zip)$' | head -n 1 || true)"
+	[ -n "$u" ] || u="$(printf '%s\n' "$urls" | grep -E 'linux-arm64' | grep -vE '\.(sha256|md5|txt|deb|rpm|pkg|sig|asc)$' | head -n 1 || true)"
+	printf '%s\n' "$u"
+}
+
+pick_sha256_asset_url() {
+	local urls="$1"
+	printf '%s\n' "$urls" | grep -E '/(SHA256SUMS|sha256sums)(\.txt)?$' | head -n 1 || true
+}
+
+query_github_release_api() {
+	local repo="$1" channel="$2" proxy="${3:-}"
+	local api_url="https://api.github.com/repos/${repo}/releases/latest"
+	[ "$channel" = "alpha" ] && api_url="https://api.github.com/repos/${repo}/releases?per_page=1"
+	local req_url
+	req_url="$(apply_github_proxy "$proxy" "$api_url")"
+	local rel_json="$RUNTIME_DIR/gh_release.api.$$"
+	local tag="" urls="" dl_url="" sha_url=""
+
+	if ! fetch_url "$req_url" "$rel_json" "prism-updater/1.0" 25 2>/dev/null || [ ! -s "$rel_json" ]; then
+		rm -f "$rel_json"
+		return 1
+	fi
+
+	if [ "$channel" = "alpha" ]; then
+		tag="$(jsonfilter -i "$rel_json" -e '@[0].tag_name' 2>/dev/null || true)"
+		urls="$(jsonfilter -i "$rel_json" -e '@[0].assets[*].browser_download_url' 2>/dev/null || true)"
+	else
+		tag="$(jsonfilter -i "$rel_json" -e '@.tag_name' 2>/dev/null || true)"
+		urls="$(jsonfilter -i "$rel_json" -e '@.assets[*].browser_download_url' 2>/dev/null || true)"
+	fi
+	rm -f "$rel_json"
+
+	[ -n "$tag" ] || return 1
+	dl_url="$(pick_arm64_asset_url "$urls")"
+	[ -n "$dl_url" ] || return 1
+	sha_url="$(pick_sha256_asset_url "$urls")"
+
+	GH_REL_TAG="$tag"
+	GH_REL_URL="$dl_url"
+	GH_REL_SHA_URL="$sha_url"
+	GH_REL_SOURCE="github-api"
+	return 0
+}
+
+query_github_release_web() {
+	local repo="$1" channel="$2" proxy="${3:-}"
+	local repo_re page_url req_url page_html="$RUNTIME_DIR/gh_release.web.$$"
+	local assets_url assets_req assets_html="$RUNTIME_DIR/gh_assets.web.$$"
+	local tag="" paths="" urls="" dl_url="" sha_url=""
+
+	repo_re="$(printf '%s' "$repo" | sed 's/\./\\./g')"
+	if [ "$channel" = "alpha" ]; then
+		page_url="https://github.com/${repo}/releases"
+	else
+		page_url="https://github.com/${repo}/releases/latest"
+	fi
+	req_url="$(apply_github_proxy "$proxy" "$page_url")"
+
+	if ! fetch_url "$req_url" "$page_html" "Mozilla/5.0 prism-updater/1.0" 25 2>/dev/null || [ ! -s "$page_html" ]; then
+		rm -f "$page_html"
+		return 1
+	fi
+
+	tag="$(grep -oE "/${repo_re}/releases/(tag|expanded_assets)/[^\"'<>[:space:]?#]+" "$page_html" 2>/dev/null | head -n 1 | sed 's|.*/||' || true)"
+	if [ -z "$tag" ]; then
+		rm -f "$page_html"
+		return 1
+	fi
+
+	assets_url="https://github.com/${repo}/releases/expanded_assets/${tag}"
+	assets_req="$(apply_github_proxy "$proxy" "$assets_url")"
+	if fetch_url "$assets_req" "$assets_html" "Mozilla/5.0 prism-updater/1.0" 25 2>/dev/null && [ -s "$assets_html" ]; then
+		paths="$(grep -oE "/${repo_re}/releases/download/[^\"'<>[:space:]?#]+" "$assets_html" 2>/dev/null | awk '!seen[$0]++' || true)"
+	fi
+	if [ -z "$paths" ]; then
+		paths="$(grep -oE "/${repo_re}/releases/download/[^\"'<>[:space:]?#]+" "$page_html" 2>/dev/null | awk '!seen[$0]++' || true)"
+	fi
+	rm -f "$page_html" "$assets_html"
+
+	[ -n "$paths" ] || return 1
+	urls="$(printf '%s\n' "$paths" | sed 's|^|https://github.com|')"
+	dl_url="$(pick_arm64_asset_url "$urls")"
+	[ -n "$dl_url" ] || return 1
+	sha_url="$(pick_sha256_asset_url "$urls")"
+
+	GH_REL_TAG="$tag"
+	GH_REL_URL="$dl_url"
+	GH_REL_SHA_URL="$sha_url"
+	GH_REL_SOURCE="github-web"
+	return 0
+}
+
+resolve_github_release() {
+	local repo="$1" channel="$2" proxy="${3:-}"
+	GH_REL_TAG=""
+	GH_REL_URL=""
+	GH_REL_SHA_URL=""
+	GH_REL_SOURCE=""
+
+	if [ -n "$proxy" ]; then
+		query_github_release_web "$repo" "$channel" "$proxy" \
+			|| query_github_release_api "$repo" "$channel" "$proxy" \
+			|| query_github_release_api "$repo" "$channel" "" \
+			|| query_github_release_web "$repo" "$channel" "" \
+			|| return 1
+	else
+		query_github_release_api "$repo" "$channel" "" \
+			|| query_github_release_web "$repo" "$channel" "" \
+			|| return 1
+	fi
+
+	if [ -n "$proxy" ]; then
+		GH_REL_URL="$(apply_github_proxy "$proxy" "$GH_REL_URL")"
+		[ -n "$GH_REL_SHA_URL" ] && GH_REL_SHA_URL="$(apply_github_proxy "$proxy" "$GH_REL_SHA_URL")"
+	fi
+	return 0
+}
+
+verify_asset_sha256() {
+	local asset_file="$1" asset_url="$2" sha_url="$3"
+	local sha_file="$RUNTIME_DIR/core_sha256.$$" fname expected actual
+	SHA_VERIFY_ERR=""
+
+	[ -n "$sha_url" ] || return 0
+	command -v sha256sum >/dev/null 2>&1 || return 0
+
+	if ! fetch_url "$sha_url" "$sha_file" "prism-updater/1.0" 25 2>/dev/null || [ ! -s "$sha_file" ]; then
+		rm -f "$sha_file"
+		log_msg "warning: SHA256SUMS unavailable, skipping hash verification"
+		return 0
+	fi
+
+	fname="$(printf '%s' "$asset_url" | sed 's/[?#].*$//;s|.*/||')"
+	expected="$(awk -v f="$fname" '{
+		h = tolower($1);
+		n = $2;
+		sub(/^\*/, "", n);
+		sub(/^\.\//, "", n);
+		if (h ~ /^[0-9a-f]{64}$/ && n == f) { print h; exit }
+	}' "$sha_file" 2>/dev/null || true)"
+	rm -f "$sha_file"
+
+	[ -n "$expected" ] || return 0
+	actual="$(sha256sum "$asset_file" 2>/dev/null | awk '{print tolower($1)}' || true)"
+	if [ -n "$actual" ] && [ "$actual" != "$expected" ]; then
+		SHA_VERIFY_ERR="SHA-256 checksum mismatch for ${fname} (expected ${expected}, got ${actual})"
+		return 1
+	fi
+	return 0
+}
+
+parse_gh_overrides() {
+	local repo_arg="${1:-}" chan_arg="${2:-}" proxy_arg="${3:-}"
+	EFF_GH_REPO="$CFG_GH_REPO"
+	EFF_GH_CHANNEL="$CFG_GH_CHANNEL"
+	EFF_GH_PROXY="$CFG_GH_PROXY"
+	GH_OVERRIDE_ERR=""
+
+	if [ -n "$repo_arg" ]; then
+		if ! EFF_GH_REPO="$(normalize_github_repo "$repo_arg")"; then
+			GH_OVERRIDE_ERR="invalid GitHub repository format (expected owner/repo)"
+			return 1
+		fi
+	else
+		EFF_GH_REPO="$(normalize_github_repo "$EFF_GH_REPO" 2>/dev/null || printf '%s' "$EFF_GH_REPO")"
+	fi
+
+	case "$chan_arg" in
+		stable|alpha) EFF_GH_CHANNEL="$chan_arg" ;;
+	esac
+
+	if [ "$proxy_arg" = "__NONE__" ]; then
+		EFF_GH_PROXY=""
+	elif [ -n "$proxy_arg" ]; then
+		if ! EFF_GH_PROXY="$(normalize_github_proxy "$proxy_arg")"; then
+			GH_OVERRIDE_ERR="invalid GitHub proxy URL (must start with http:// or https://)"
+			return 1
+		fi
+	elif [ -n "$EFF_GH_PROXY" ]; then
+		EFF_GH_PROXY="$(normalize_github_proxy "$EFF_GH_PROXY" 2>/dev/null || true)"
+	fi
+	return 0
+}
+
 cmd_check_update() {
 	load_uci_cfg
 	mkdir -p "$RUNTIME_DIR"
-	local core_bin local_ver="none" remote_tag="" dl_url="" fetched=0
+	local repo_arg="${1:-}" chan_arg="${2:-}" proxy_arg="${3:-}"
+	local core_bin local_ver="none"
+
 	if core_bin="$(resolve_core_bin)"; then
 		local_ver="$(probe_core_version "$core_bin" | awk '{print $3}' || true)"
 		[ -n "$local_ver" ] || local_ver="installed"
 	fi
 
-	local api_url="https://api.github.com/repos/${CFG_GH_REPO}/releases/latest"
-	[ "$CFG_GH_CHANNEL" = "alpha" ] && api_url="https://api.github.com/repos/${CFG_GH_REPO}/releases?per_page=1"
-
-	local rel_json="$RUNTIME_DIR/gh_release.json.$$"
-	if fetch_url "$api_url" "$rel_json" "prism-updater/1.0" 2>/dev/null && [ -s "$rel_json" ]; then
-		fetched=1
-	elif [ -n "$CFG_GH_PROXY" ]; then
-		local proxied_api="${CFG_GH_PROXY%/}/${api_url}"
-		if fetch_url "$proxied_api" "$rel_json" "prism-updater/1.0" 2>/dev/null && [ -s "$rel_json" ]; then
-			fetched=1
-		fi
-	fi
-
-	if [ "$fetched" -eq 1 ]; then
-		if [ "$CFG_GH_CHANNEL" = "alpha" ]; then
-			remote_tag="$(jsonfilter -i "$rel_json" -e '@[0].tag_name' 2>/dev/null || true)"
-			dl_url="$(jsonfilter -i "$rel_json" -e '@[0].assets[*].browser_download_url' 2>/dev/null | grep -E 'linux-arm64.*\.gz$' | grep -v '\.tar\.gz$' | grep -v 'compatible' | head -n 1 || true)"
-			[ -n "$dl_url" ] || dl_url="$(jsonfilter -i "$rel_json" -e '@[0].assets[*].browser_download_url' 2>/dev/null | grep -E 'linux-arm64.*\.tar\.gz$' | grep -v 'compatible' | head -n 1 || true)"
-		else
-			remote_tag="$(jsonfilter -i "$rel_json" -e '@.tag_name' 2>/dev/null || true)"
-			dl_url="$(jsonfilter -i "$rel_json" -e '@.assets[*].browser_download_url' 2>/dev/null | grep -E 'linux-arm64.*\.gz$' | grep -v '\.tar\.gz$' | grep -v 'compatible' | head -n 1 || true)"
-			[ -n "$dl_url" ] || dl_url="$(jsonfilter -i "$rel_json" -e '@.assets[*].browser_download_url' 2>/dev/null | grep -E 'linux-arm64.*\.tar\.gz$' | grep -v 'compatible' | head -n 1 || true)"
-		fi
-	fi
-	rm -f "$rel_json"
-
-	if [ -z "$remote_tag" ]; then
+	if ! parse_gh_overrides "$repo_arg" "$chan_arg" "$proxy_arg"; then
 		json_init
 		json_add_boolean ok 0
 		json_add_string core_mode "$CFG_CORE_MODE"
 		json_add_string local_version "$local_ver"
 		json_add_string remote_version "unavailable"
-		json_add_string error "failed to query GitHub Releases API (check network or configure GitHub proxy)"
+		json_add_string error "$GH_OVERRIDE_ERR"
 		json_dump
 		echo ""
 		return 1
 	fi
 
-	if [ -n "$CFG_GH_PROXY" ] && [ -n "$dl_url" ]; then
-		case "$dl_url" in
-			"${CFG_GH_PROXY%/}/"*) ;;
-			*) dl_url="${CFG_GH_PROXY%/}/${dl_url}" ;;
-		esac
+	if ! resolve_github_release "$EFF_GH_REPO" "$EFF_GH_CHANNEL" "$EFF_GH_PROXY"; then
+		json_init
+		json_add_boolean ok 0
+		json_add_string core_mode "$CFG_CORE_MODE"
+		json_add_string local_version "$local_ver"
+		json_add_string remote_version "unavailable"
+		json_add_string repo "$EFF_GH_REPO"
+		json_add_string error "failed to query GitHub Releases for ${EFF_GH_REPO} (check network or configure GitHub proxy)"
+		json_dump
+		echo ""
+		return 1
 	fi
 
 	json_init
 	json_add_boolean ok 1
 	json_add_string core_mode "$CFG_CORE_MODE"
 	json_add_string local_version "$local_ver"
-	json_add_string remote_version "$remote_tag"
-	json_add_string download_url "${dl_url:-}"
-	json_add_string repo "$CFG_GH_REPO"
+	json_add_string remote_version "$GH_REL_TAG"
+	json_add_string download_url "${GH_REL_URL:-}"
+	json_add_string sha256_url "${GH_REL_SHA_URL:-}"
+	json_add_string repo "$EFF_GH_REPO"
+	json_add_string source "$GH_REL_SOURCE"
 	json_dump
 	echo ""
 }
 
-cmd_download_core() {
-	load_uci_cfg
-	local target_bin=""
-	if ! target_bin="$(safe_core_target_path "$CFG_CORE_PATH")"; then
-		json_error "invalid core_path '$CFG_CORE_PATH'"
-		return 1
-	fi
-	mkdir -p "$RUNTIME_DIR" "$(dirname "$target_bin")"
-	local info dl_url tmp_gz="$RUNTIME_DIR/core.dl.$$.gz" tmp_bin="$RUNTIME_DIR/core.dl.$$.bin"
-	info="$(cmd_check_update || true)"
-	dl_url="$(printf '%s' "$info" | jsonfilter -e '@.download_url' 2>/dev/null || true)"
-	if [ -z "$dl_url" ]; then
-		json_error "no linux-arm64 release asset found from GitHub API"
-		return 1
-	fi
-	if ! fetch_url "$dl_url" "$tmp_gz" "prism-updater/1.0"; then
-		rm -f "$tmp_gz"
-		json_error "asset download failed"
-		return 1
-	fi
-	if ! gzip -dc "$tmp_gz" > "$tmp_bin" 2>/dev/null; then
-		rm -f "$tmp_gz" "$tmp_bin"
-		json_error "gzip decompression failed"
-		return 1
-	fi
-	rm -f "$tmp_gz"
-	case "$dl_url" in
-		*.tar.gz)
-			local ext_dir="$RUNTIME_DIR/core.tar.$$"
-			mkdir -p "$ext_dir"
-			if tar -xf "$tmp_bin" -C "$ext_dir" 2>/dev/null; then
-				local f
-				for f in $(find "$ext_dir" -type f 2>/dev/null); do
-					if [ "$(hexdump -v -n 4 -e '1/1 "%02x"' "$f" 2>/dev/null || true)" = "7f454c46" ]; then
-						mv -f "$f" "$tmp_bin"
-						break
-					fi
-				done
-			fi
-			rm -rf "$ext_dir"
-			;;
-	esac
+CORE_DL_STATUS_FILE="$RUNTIME_DIR/core_dl.status"
+CORE_DL_PID_FILE="$RUNTIME_DIR/core_dl.pid"
+CORE_DL_TMP_REF="$RUNTIME_DIR/core_dl.tmpfile"
 
+write_core_dl_status() {
+	local st_state="$1" st_stage="$2" st_ok="$3" st_err="${4:-}"
+	local st_ver="${5:-}" st_full="${6:-}" st_path="${7:-}" st_bytes="${8:-0}"
+	local st_restarted="${9:-0}" st_dl_bytes="${10:-0}" st_tag="${11:-}" st_repo="${12:-}"
+	local tmp_st="${CORE_DL_STATUS_FILE}.tmp.$$"
+
+	mkdir -p "$RUNTIME_DIR"
+	(
+		json_init
+		json_add_boolean ok "$st_ok"
+		json_add_string state "$st_state"
+		json_add_string stage "$st_stage"
+		[ -n "$st_err" ] && json_add_string error "$st_err"
+		[ -n "$st_ver" ] && json_add_string version "$st_ver"
+		[ -n "$st_full" ] && json_add_string full_version "$st_full"
+		[ -n "$st_path" ] && json_add_string path "$st_path"
+		json_add_int bytes "$st_bytes"
+		json_add_int downloaded_bytes "$st_dl_bytes"
+		json_add_boolean restarted "$st_restarted"
+		[ -n "$st_tag" ] && json_add_string remote_version "$st_tag"
+		[ -n "$st_repo" ] && json_add_string repo "$st_repo"
+		json_dump
+		echo ""
+	) > "$tmp_st"
+	mv -f "$tmp_st" "$CORE_DL_STATUS_FILE"
+}
+
+run_core_download_pipeline() {
+	local restart_flag="${1:-0}" repo_arg="${2:-}" chan_arg="${3:-}" proxy_arg="${4:-}" async_mode="${5:-0}"
+	local target_bin="" target_dir="" tmp_dl="" work_dir="" restarted=0 new_ver="" bin_bytes=0
+
+	load_uci_cfg
+	mkdir -p "$RUNTIME_DIR"
+
+	if ! target_bin="$(safe_core_target_path "$CFG_CORE_PATH")"; then
+		local msg="invalid core_path '$CFG_CORE_PATH'"
+		[ "$async_mode" = "1" ] && write_core_dl_status "error" "failed" 0 "$msg" || json_error "$msg"
+		return 1
+	fi
+
+	if ! parse_gh_overrides "$repo_arg" "$chan_arg" "$proxy_arg"; then
+		[ "$async_mode" = "1" ] && write_core_dl_status "error" "failed" 0 "$GH_OVERRIDE_ERR" || json_error "$GH_OVERRIDE_ERR"
+		return 1
+	fi
+
+	[ "$async_mode" = "1" ] && write_core_dl_status "running" "checking" 1 "" "" "" "$target_bin" 0 0 0 "" "$EFF_GH_REPO"
+	if ! resolve_github_release "$EFF_GH_REPO" "$EFF_GH_CHANNEL" "$EFF_GH_PROXY"; then
+		local msg="no linux-arm64 release asset found from ${EFF_GH_REPO} (check network or GitHub proxy)"
+		[ "$async_mode" = "1" ] && write_core_dl_status "error" "failed" 0 "$msg" "" "" "$target_bin" 0 0 0 "" "$EFF_GH_REPO" || json_error "$msg"
+		return 1
+	fi
+
+	target_dir="$(dirname "$target_bin")"
+	mkdir -p "$target_dir"
+	tmp_dl="$RUNTIME_DIR/core.dl.$$.pkg"
+	work_dir="${target_dir}/.prism_core_work.$$"
+
+	if [ "$async_mode" = "1" ]; then
+		printf '%s\n' "$tmp_dl" > "$CORE_DL_TMP_REF"
+		write_core_dl_status "running" "downloading" 1 "" "" "" "$target_bin" 0 0 0 "$GH_REL_TAG" "$EFF_GH_REPO"
+	fi
+
+	if ! fetch_url "$GH_REL_URL" "$tmp_dl" "prism-updater/1.0" 300 2>/dev/null || [ ! -s "$tmp_dl" ]; then
+		rm -f "$tmp_dl" "$CORE_DL_TMP_REF"
+		local msg="asset download failed (${GH_REL_TAG} from ${EFF_GH_REPO}; try configuring a GitHub proxy)"
+		[ "$async_mode" = "1" ] && write_core_dl_status "error" "failed" 0 "$msg" "" "" "$target_bin" 0 0 0 "$GH_REL_TAG" "$EFF_GH_REPO" || json_error "$msg"
+		return 1
+	fi
+
+	local dl_bytes
+	dl_bytes="$(file_size_bytes "$tmp_dl")"
+	rm -f "$CORE_DL_TMP_REF"
+
+	[ "$async_mode" = "1" ] && write_core_dl_status "running" "verifying" 1 "" "" "" "$target_bin" 0 0 "$dl_bytes" "$GH_REL_TAG" "$EFF_GH_REPO"
+	SHA_VERIFY_ERR=""
+	if ! verify_asset_sha256 "$tmp_dl" "$GH_REL_URL" "$GH_REL_SHA_URL"; then
+		rm -f "$tmp_dl"
+		local msg="${SHA_VERIFY_ERR:-SHA-256 verification failed}"
+		[ "$async_mode" = "1" ] && write_core_dl_status "error" "failed" 0 "$msg" "" "" "$target_bin" 0 0 "$dl_bytes" "$GH_REL_TAG" "$EFF_GH_REPO" || json_error "$msg"
+		return 1
+	fi
+
+	[ "$async_mode" = "1" ] && write_core_dl_status "running" "extracting" 1 "" "" "" "$target_bin" 0 0 "$dl_bytes" "$GH_REL_TAG" "$EFF_GH_REPO"
+	EXTRACT_CORE_BIN=""
+	EXTRACT_CORE_ERR=""
+	if ! extract_core_archive "$tmp_dl" "$work_dir"; then
+		rm -rf "$tmp_dl" "$work_dir"
+		local msg="${EXTRACT_CORE_ERR:-archive decompression failed}"
+		[ "$async_mode" = "1" ] && write_core_dl_status "error" "failed" 0 "$msg" "" "" "$target_bin" 0 0 "$dl_bytes" "$GH_REL_TAG" "$EFF_GH_REPO" || json_error "$msg"
+		return 1
+	fi
+	rm -f "$tmp_dl"
+
+	[ "$async_mode" = "1" ] && write_core_dl_status "running" "staging" 1 "" "" "" "$target_bin" 0 0 "$dl_bytes" "$GH_REL_TAG" "$EFF_GH_REPO"
 	STAGE_CORE_ERR=""
 	STAGE_CORE_VER=""
-	if ! verify_and_stage_core_elf "$tmp_bin" "$target_bin"; then
-		rm -f "$tmp_bin"
-		json_error "${STAGE_CORE_ERR:-downloaded binary verification failed}"
+	if [ -z "$EXTRACT_CORE_BIN" ] || ! verify_and_stage_core_elf "$EXTRACT_CORE_BIN" "$target_bin" 1; then
+		rm -rf "$work_dir"
+		local msg="${STAGE_CORE_ERR:-downloaded binary verification failed}"
+		[ "$async_mode" = "1" ] && write_core_dl_status "error" "failed" 0 "$msg" "" "" "$target_bin" 0 0 "$dl_bytes" "$GH_REL_TAG" "$EFF_GH_REPO" || json_error "$msg"
 		return 1
 	fi
-	rm -f "$tmp_bin"
+	rm -rf "$work_dir"
 
-	local new_ver
+	clear_last_error
+	log_msg "downloaded core (${EFF_GH_REPO}@${GH_REL_TAG} via ${GH_REL_SOURCE}) -> $target_bin [$STAGE_CORE_VER]"
+
+	if [ "$restart_flag" = "1" ] && pgrep -f "$RUNTIME_DIR/config.yaml" >/dev/null 2>&1; then
+		[ "$async_mode" = "1" ] && write_core_dl_status "running" "restarting" 1 "" "" "$STAGE_CORE_VER" "$target_bin" 0 0 "$dl_bytes" "$GH_REL_TAG" "$EFF_GH_REPO"
+		if /etc/init.d/prism restart >/dev/null 2>&1; then
+			restarted=1
+		fi
+	fi
+
 	new_ver="$(printf '%s\n' "$STAGE_CORE_VER" | awk '{print $3}')"
-	[ -n "$new_ver" ] || new_ver="installed"
+	[ -n "$new_ver" ] || new_ver="$GH_REL_TAG"
+	bin_bytes="$(file_size_bytes "$target_bin")"
+
+	if [ "$async_mode" = "1" ]; then
+		write_core_dl_status "done" "done" 1 "" "$new_ver" "$STAGE_CORE_VER" "$target_bin" "$bin_bytes" "$restarted" "$dl_bytes" "$GH_REL_TAG" "$EFF_GH_REPO"
+		return 0
+	fi
+
 	json_init
 	json_add_boolean ok 1
 	json_add_string path "$target_bin"
 	json_add_string version "$new_ver"
 	json_add_string full_version "$STAGE_CORE_VER"
-	json_add_int bytes "$(file_size_bytes "$target_bin")"
+	json_add_int bytes "$bin_bytes"
+	json_add_boolean restarted "$restarted"
+	json_add_string remote_version "$GH_REL_TAG"
+	json_add_string repo "$EFF_GH_REPO"
+	json_add_string source "$GH_REL_SOURCE"
 	json_dump
 	echo ""
 	return 0
+}
+
+cmd_download_core() {
+	run_core_download_pipeline "${1:-0}" "${2:-}" "${3:-}" "${4:-}" 0
+}
+
+cmd_download_core_worker() {
+	mkdir -p "$RUNTIME_DIR"
+	printf '%s\n' "$$" > "$CORE_DL_PID_FILE"
+	trap 'rm -f "$CORE_DL_PID_FILE" "$CORE_DL_TMP_REF"' EXIT INT TERM
+	run_core_download_pipeline "${1:-0}" "${2:-}" "${3:-}" "${4:-}" 1
+}
+
+cmd_download_core_start() {
+	load_uci_cfg
+	mkdir -p "$RUNTIME_DIR"
+	local restart_flag="${1:-0}" repo_arg="${2:-}" chan_arg="${3:-}" proxy_arg="${4:-}"
+	local target_bin="" old_pid=""
+
+	if [ -f "$CORE_DL_PID_FILE" ]; then
+		old_pid="$(cat "$CORE_DL_PID_FILE" 2>/dev/null || true)"
+		if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+			json_init
+			json_add_boolean ok 1
+			json_add_boolean started 0
+			json_add_string state "running"
+			json_dump
+			echo ""
+			return 0
+		fi
+		rm -f "$CORE_DL_PID_FILE"
+	fi
+
+	if ! target_bin="$(safe_core_target_path "$CFG_CORE_PATH")"; then
+		json_error "invalid core_path '$CFG_CORE_PATH'"
+		return 1
+	fi
+	if ! parse_gh_overrides "$repo_arg" "$chan_arg" "$proxy_arg"; then
+		json_error "$GH_OVERRIDE_ERR"
+		return 1
+	fi
+
+	write_core_dl_status "running" "checking" 1 "" "" "" "$target_bin" 0 0 0 "" "$EFF_GH_REPO"
+	(
+		exec </dev/null >/dev/null 2>&1
+		exec "$0" download-core-worker "$restart_flag" "$repo_arg" "$chan_arg" "$proxy_arg"
+	) &
+	printf '%s\n' "$!" > "$CORE_DL_PID_FILE"
+
+	json_init
+	json_add_boolean ok 1
+	json_add_boolean started 1
+	json_add_string state "running"
+	json_add_string repo "$EFF_GH_REPO"
+	json_dump
+	echo ""
+	return 0
+}
+
+cmd_download_core_status() {
+	mkdir -p "$RUNTIME_DIR"
+	if [ ! -f "$CORE_DL_STATUS_FILE" ]; then
+		json_init
+		json_add_boolean ok 1
+		json_add_string state "idle"
+		json_dump
+		echo ""
+		return 0
+	fi
+
+	local st_state="" st_stage="" st_pid="" tmp_path="" live_bytes=0
+	st_state="$(jsonfilter -i "$CORE_DL_STATUS_FILE" -e '@.state' 2>/dev/null || true)"
+	st_stage="$(jsonfilter -i "$CORE_DL_STATUS_FILE" -e '@.stage' 2>/dev/null || true)"
+
+	if [ "$st_state" = "running" ]; then
+		st_pid="$(cat "$CORE_DL_PID_FILE" 2>/dev/null || true)"
+		if [ -z "$st_pid" ] || ! kill -0 "$st_pid" 2>/dev/null; then
+			rm -f "$CORE_DL_PID_FILE" "$CORE_DL_TMP_REF"
+			write_core_dl_status "error" "failed" 0 "core download worker exited unexpectedly"
+		elif [ "$st_stage" = "downloading" ] && [ -f "$CORE_DL_TMP_REF" ]; then
+			tmp_path="$(cat "$CORE_DL_TMP_REF" 2>/dev/null || true)"
+			if [ -n "$tmp_path" ] && [ -f "$tmp_path" ]; then
+				live_bytes="$(file_size_bytes "$tmp_path")"
+				sed "s/\"downloaded_bytes\":[[:space:]]*[0-9]*/\"downloaded_bytes\": ${live_bytes}/" "$CORE_DL_STATUS_FILE"
+				return 0
+			fi
+		fi
+	fi
+
+	cat "$CORE_DL_STATUS_FILE"
 }
 
 cmd_download_ui() {
@@ -1682,11 +2362,16 @@ cmd_diag() {
 	fi
 	printf '\n--- TUN Interface (%s) ---\n' "$CFG_TUN_DEV"
 	ip addr show dev "$CFG_TUN_DEV" 2>&1 || true
+	printf 'rp_filter: all=%s %s=%s\n' "$(cat /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || echo '-')" "$CFG_TUN_DEV" "$(cat "/proc/sys/net/ipv4/conf/${CFG_TUN_DEV}/rp_filter" 2>/dev/null || echo '-')"
+	printf '\n--- Default & Table %s Routes ---\n' "$RT_TABLE"
+	ip route show default 2>&1 || true
+	ip -6 route show default 2>&1 || true
+	ip route show table "$RT_TABLE" 2>&1 || true
 	printf '\n--- IP Rules (table %s) ---\n' "$RT_TABLE"
 	ip rule list 2>&1 | grep -E "lookup $RT_TABLE|pref $RT_PREF" || echo '(none)'
 	printf '\n--- nftables table inet prism ---\n'
-	if nft list table inet prism >/dev/null 2>&1; then
-		nft list chains inet prism 2>&1 | head -n 40
+	if nft_table_exists prism; then
+		nft -t list table inet prism 2>&1 | head -n 40
 	else
 		echo '(table inet prism not loaded)'
 	fi
@@ -1752,7 +2437,7 @@ cmd_status() {
 		geodata_bytes=$((geodata_bytes + $(file_size_bytes "$gf")))
 	done
 
-	nft list table inet prism >/dev/null 2>&1 && nft_active=1
+	nft_table_exists prism && nft_active=1
 
 	json_init
 	json_add_boolean enabled "$( [ "$CFG_ENABLED" = "1" ] && echo 1 || echo 0 )"
@@ -1772,6 +2457,8 @@ cmd_status() {
 	json_add_boolean geodata_geosite "$geosite_ok"
 	json_add_int geodata_bytes "$geodata_bytes"
 	json_add_string last_error "$last_err"
+	json_add_string dataplane_mode "$CFG_DATAPLANE_MODE"
+	json_add_int tproxy_port "$CFG_TPROXY_PORT"
 	json_add_int ctrl_port "$CFG_CTRL_PORT"
 	json_add_int mixed_port "$CFG_MIXED_PORT"
 	json_add_int cn_v4_count "${cn4_cnt:-0}"
@@ -1810,14 +2497,17 @@ case "${1:-status}" in
 	validate-profile) cmd_validate_profile "${2:-}" ;;
 	update-chnroute) cmd_update_chnroute ;;
 	update-geodata) cmd_update_geodata ;;
-	check-update) cmd_check_update ;;
-	download-core) cmd_download_core ;;
+	check-update) cmd_check_update "${2:-}" "${3:-}" "${4:-}" ;;
+	download-core) cmd_download_core "${2:-0}" "${3:-}" "${4:-}" "${5:-}" ;;
+	download-core-start) cmd_download_core_start "${2:-0}" "${3:-}" "${4:-}" "${5:-}" ;;
+	download-core-worker) cmd_download_core_worker "${2:-0}" "${3:-}" "${4:-}" "${5:-}" ;;
+	download-core-status) cmd_download_core_status ;;
 	install-core) cmd_install_core "${2:-}" "${3:-}" "${4:-0}" ;;
 	download-ui) cmd_download_ui ;;
 	diag) cmd_diag ;;
 	status) cmd_status ;;
 	*)
-		echo "Usage: $0 {status|prepare|sync-cron|post-up|fw-reload|down|flush-mem|resolve-core|update-sub|apply-profile|validate-profile|update-chnroute|update-geodata|check-update|download-core|install-core|download-ui|clear-logs|diag}" >&2
+		echo "Usage: $0 {status|prepare|sync-cron|post-up|fw-reload|down|flush-mem|resolve-core|update-sub|apply-profile|validate-profile|update-chnroute|update-geodata|check-update|download-core|download-core-start|download-core-status|install-core|download-ui|clear-logs|diag}" >&2
 		exit 2
 		;;
 esac
