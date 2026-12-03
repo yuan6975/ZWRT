@@ -20,7 +20,7 @@ on:
           - zte_zxslc-sr1010
           - zte_zxslc-sr1010-max
       add_extra_packages:
-        description: '是否加入 timecontrol / socat / DDNS / IPTV'
+        description: '是否加入 timecontrol / socat / DDNS / IPTV / UPnP'
         required: true
         default: true
         type: boolean
@@ -97,8 +97,10 @@ jobs:
           git clone --depth 1 -b js https://github.com/gaobin89/luci-app-timecontrol.git /tmp/timecontrol
           cp -r /tmp/timecontrol/luci-app-timecontrol package/custom/
 
-          # 2) luci-app-socat（mylucien 版：仓库根目录即包体，依赖已适配新版 LuCI / FW4）
-          git clone --depth 1 https://github.com/mylucien/luci-app-socat.git package/custom/luci-app-socat
+          # 2) luci-app-socat（1522042029 版：包体在子目录 luci-app-socat/）
+          # 依赖 +luci-compat 在 ZWRT 的 LuCI 中存在（modules/luci-compat），无需改写
+          git clone --depth 1 https://github.com/1522042029/luci-app-socat.git /tmp/socat
+          cp -r /tmp/socat/luci-app-socat package/custom/
 
           echo "--- 已添加的第三方包 ---"
           ls -1 package/custom/
@@ -120,13 +122,14 @@ jobs:
           CONFIG_PACKAGE_luci-app-zte-iptv=y
           CONFIG_PACKAGE_luci-app-timecontrol=y
           CONFIG_PACKAGE_luci-app-socat=y
+          CONFIG_PACKAGE_luci-app-upnp=y
           CONFIG_PACKAGE_openssh-sftp-server=y
           EOF
           fi
 
           make defconfig
           echo "--- 关键配置项 ---"
-          grep -E 'CONFIG_TARGET_zte|CONFIG_PACKAGE_(luci-app-(ddns|zte-iptv|timecontrol|socat)|ddns-scripts|bind-host|openssh-sftp-server)' .config || true
+          grep -E 'CONFIG_TARGET_zte|CONFIG_PACKAGE_(luci-app-(ddns|zte-iptv|timecontrol|socat|upnp)|ddns-scripts|bind-host|openssh-sftp-server)' .config || true
 
       - name: 下载源码包
         run: |
@@ -169,6 +172,6 @@ jobs:
             自动编译产物
             - 源码：${{ github.repository }} @ ${{ github.sha }}
             - 机型：${{ inputs.device || 'star_sg350h' }}
-            - 附加包：timecontrol / socat / DDNS / IPTV（若勾选）
+            - 附加包：timecontrol / socat / DDNS / IPTV / UPnP（若勾选）
             - 刷机有风险，请先备份原厂固件与校准数据
           files: artifacts/*
