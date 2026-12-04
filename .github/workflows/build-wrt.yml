@@ -48,6 +48,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360
 
+    # 手动触发时按勾选；push 触发时（无 inputs）默认都启用
+    env:
+      ADD_EXTRA: ${{ github.event_name != 'workflow_dispatch' || inputs.add_extra_packages }}
+      UPLOAD_RELEASE: ${{ github.event_name != 'workflow_dispatch' || inputs.upload_release }}
+
     steps:
       - name: 检出源码
         uses: actions/checkout@v4
@@ -89,7 +94,7 @@ jobs:
           ./scripts/feeds install -a
 
       - name: 添加第三方软件包
-        if: ${{ inputs.add_extra_packages }}
+        if: env.ADD_EXTRA == 'true'
         run: |
           mkdir -p package/custom
 
@@ -114,7 +119,7 @@ jobs:
           CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y
           EOF
 
-          if [ "${{ inputs.add_extra_packages }}" = "true" ]; then
+          if [ "$ADD_EXTRA" = "true" ]; then
             cat >> .config <<'EOF'
           CONFIG_PACKAGE_luci-app-ddns=y
           CONFIG_PACKAGE_ddns-scripts=y
@@ -167,7 +172,7 @@ jobs:
           retention-days: 30
 
       - name: 发布 Release
-        if: ${{ inputs.upload_release && steps.collect.outputs.success == '1' }}
+        if: ${{ env.UPLOAD_RELEASE == 'true' && steps.collect.outputs.success == '1' }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: zwrt-${{ inputs.device || 'star_sg350h' }}-${{ github.run_number }}
@@ -176,6 +181,6 @@ jobs:
             自动编译产物
             - 源码：${{ github.repository }} @ ${{ github.sha }}
             - 机型：${{ inputs.device || 'star_sg350h' }}
-            - 附加包：timecontrol / socat / DDNS / IPTV / UPnP（若勾选）
+            - 附加包：timecontrol / socat / DDNS / IPTV / UPnP（手动触发时按勾选）
             - 刷机有风险，请先备份原厂固件与校准数据
           files: artifacts/*
