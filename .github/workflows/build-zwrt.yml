@@ -102,9 +102,9 @@ jobs:
           git clone --depth 1 -b js https://github.com/gaobin89/luci-app-timecontrol.git /tmp/timecontrol
           cp -r /tmp/timecontrol/luci-app-timecontrol package/custom/
 
-          # 2) luci-app-socat（yuan6975版：包体在子目录 luci-app-socat/）
+          # 2) luci-app-socat（Hotinosin版：包体在子目录 luci-app-socat/）
           # 依赖 +luci-compat 在 ZWRT 的 LuCI 中存在（modules/luci-compat），无需改写
-          git clone --depth 1 https://github.com/yuan6975/luci-app-socat.git /tmp/socat
+          git clone --depth 1 https://github.com/Hotinosin/luci-app-socat.git /tmp/socat
           cp -r /tmp/socat/luci-app-socat package/custom/
 
           echo "--- 已添加的第三方包 ---"
