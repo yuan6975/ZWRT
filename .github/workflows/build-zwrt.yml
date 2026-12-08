@@ -266,7 +266,7 @@ jobs:
             自动编译产物
             - 源码：${{ github.repository }} @ ${{ github.sha }}
             - 机型：${{ inputs.device || 'star_sg350h' }}
-            - 附加包：timecontrol / socat / DDNS / IPTV / UPnP（手动触发时按勾选）
+            - 附加包： socat / DDNS / IPTV / UPnP（手动触发时按勾选）
 
             ### 下载后先核对校验值
             ```
