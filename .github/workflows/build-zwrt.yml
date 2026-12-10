@@ -1,10 +1,17 @@
 # ZWRT (SG350H) 在线编译工作流
-# 放到 fork 仓库的 .github/workflows/build-wrt.yml
 #
-# 相对原版的改动（逐处标注）：
+# 相对上一版的改动（逐处标注）：
+#   [改]  移除 luci-app-timecontrol（已不需要）
+#   [改]  luci-app-prism 直接启用——它是仓库自带的本地包 package/fxfall/luci-app-prism，
+#         不在任何 feed 里，所以不用 clone，也不是之前误判的"不存在"
+#   [改]  add_extra_packages / unlock_others 默认值均为 true，push 触发也按默认走
 #   [新增] 产物门禁：用 fwtool -i 校验元数据 CRC，坏件直接让任务失败，绝不发出去
 #   [新增] 生成并发布 SHA256SUMS，同时把大小/校验值写进 Actions 摘要，方便下载后核对
+#   [新增] 解锁 others 分区（默认开）：SG350H 装 bootweb 的前置条件，只解锁 others，校准区不动
+#   [新增] 固件 DTB 自检：从 sysupgrade.bin 反查 DTB，确认 others 的只读标志符合预期
+#   [新增] 附加包落地检查：某个包在 feeds 里不存在时，defconfig 会静默丢弃，这里明确报出来
 #   [改]   artifact 上传关闭二次压缩（固件是二进制，再压缩纯耗时间）
+#   [改]   env 化 ADD_EXTRA / UPLOAD_RELEASE / UNLOCK_OTHERS，push 触发与手动触发行为一致
 #
 # ⚠ 重要：不要用 `sysupgrade -T` 当门禁。
 #   实测这台机型上它无论文件好坏都返回退出码 0，只在 stderr 打一行
@@ -29,7 +36,12 @@ on:
           - zte_zxslc-sr1010
           - zte_zxslc-sr1010-max
       add_extra_packages:
-        description: '是否加入 socat / DDNS / IPTV / UPnP'
+        description: '是否加入 socat / DDNS / IPTV / UPnP / curl / wget / htop / prism'
+        required: true
+        default: true
+        type: boolean
+      unlock_others:
+        description: '解锁 others 分区（装 bootweb 用，仅 SG350H）'
         required: true
         default: true
         type: boolean
@@ -43,7 +55,7 @@ on:
     paths:
       - 'target/linux/zte/**'
       - 'package/**'
-      - '.github/workflows/build-zwrt.yml'      
+      - '.github/workflows/build-zwrt.yml'
 
 permissions:
   contents: write
@@ -57,9 +69,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360
 
-    # 手动触发时按勾选；push 触发时（无 inputs）默认都启用
+    # 手动触发时按勾选；push 触发时（无 inputs）按默认值走：加第三方包 + 解锁 others
     env:
       ADD_EXTRA: ${{ github.event_name != 'workflow_dispatch' || inputs.add_extra_packages }}
+      UNLOCK_OTHERS: ${{ github.event_name != 'workflow_dispatch' || inputs.unlock_others }}
       UPLOAD_RELEASE: ${{ github.event_name != 'workflow_dispatch' || inputs.upload_release }}
 
     steps:
@@ -84,7 +97,35 @@ jobs:
             libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano \
             ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
             python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs \
-            upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+            upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd u-boot-tools
+
+      # ============ [新增] 解锁 others：装 bootweb 的前置条件 ============
+      # 原版 DTS 把 others 锁成 read-only，Linux 侧 open(O_RDWR) 直接 EPERM，
+      # 所以装 bootweb 只能先刷一份「others 可写」的固件。
+      # 这里只删 others 的 2 处 read-only（NAND / SPI 两套分区表各一处），
+      # boot / parameter tags / GN25L95_datas 保持只读——后两个是不可再生的校准区。
+      - name: 解锁 others 分区（装 bootweb 前置）
+        if: env.UNLOCK_OTHERS == 'true' && (inputs.device || 'star_sg350h') == 'star_sg350h'
+        run: |
+          python3 - <<'PY'
+          import re, sys, pathlib
+          p = pathlib.Path("target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-star-sg350h.dts")
+          src = p.read_text()
+          before = src.count("read-only")
+          hit = [0]
+
+          def strip_ro(m):
+              body, n = re.subn(r'[ \t]*read-only;[ \t]*\n', '', m.group(1))
+              hit[0] += n
+              return body
+
+          new = re.sub(r'(label\s*=\s*"others";[\s\S]*?\};)', strip_ro, src)
+          if hit[0] == 0:
+              sys.exit("未找到 others 的 read-only，DTS 结构可能已变化，请人工确认")
+          p.write_text(new)
+          print(f"已解锁 others {hit[0]} 处，read-only 总数 {before} -> {new.count('read-only')}")
+          PY
+          git diff --stat || true
 
       - name: 缓存下载与 ccache
         uses: actions/cache@v4
@@ -107,13 +148,14 @@ jobs:
         run: |
           mkdir -p package/custom
 
-          # 1) luci-app-socat（Hotinosin版：包体在子目录 luci-app-socat/）
-          # 依赖 +luci-compat 在 ZWRT 的 LuCI 中存在（modules/luci-compat），无需改写
+          # luci-app-socat（Hotinosin 版：包体在子目录 luci-app-socat/）
+          # 依赖 +socat +luci +luci-compat；ZWRT 的 LuCI 里有 modules/luci-compat，无需改写
           git clone --depth 1 https://github.com/Hotinosin/luci-app-socat.git /tmp/socat
           cp -r /tmp/socat/luci-app-socat package/custom/
-          
+
           echo "--- 已添加的第三方包 ---"
           ls -1 package/custom/
+          ls -1 package/custom/luci-app-socat/
 
       - name: 生成配置
         run: |
@@ -130,7 +172,6 @@ jobs:
           CONFIG_PACKAGE_ddns-scripts=y
           CONFIG_PACKAGE_bind-host=y
           CONFIG_PACKAGE_luci-app-zte-iptv=y
-          CONFIG_PACKAGE_luci-app-timecontrol=y
           CONFIG_PACKAGE_luci-app-socat=y
           CONFIG_PACKAGE_luci-app-upnp=y
           CONFIG_PACKAGE_openssh-sftp-server=y
@@ -142,8 +183,25 @@ jobs:
           fi
 
           make defconfig
-          echo "--- 关键配置项 ---"
-          grep -E 'CONFIG_TARGET_zte|CONFIG_PACKAGE_(luci-app-(ddns|zte-iptv|timecontrol|socat|upnp)|ddns-scripts|bind-host|openssh-sftp-server)' .config || true
+
+          echo "--- 目标配置 ---"
+          grep -E 'CONFIG_TARGET_zte' .config || true
+
+          # [新增] defconfig 遇到不存在的包会静默丢掉（有的版本连警告都不打），
+          # 结果就是你以为装了、实际固件里没有。逐个点名确认，缺的标 warning。
+          if [ "$ADD_EXTRA" = "true" ]; then
+            echo "--- 附加包落地检查 ---"
+            for pkg in luci-app-ddns ddns-scripts bind-host luci-app-zte-iptv \
+                       luci-app-socat luci-app-upnp \
+                       openssh-sftp-server curl wget-ssl htop luci-app-prism; do
+              if grep -q "^CONFIG_PACKAGE_${pkg}=y" .config; then
+                echo "  [OK]   $pkg"
+              else
+                echo "::warning title=包未生效::${pkg} 未进入 .config（feeds 里没有这个包，或依赖不满足），实际不会编译进固件"
+                echo "  [MISS] $pkg"
+              fi
+            done
+          fi
 
       - name: 下载源码包
         run: |
@@ -159,13 +217,17 @@ jobs:
         run: |
           mkdir -p artifacts
           SUCCESS=0
+          SUFFIX=""
+          if [ "$UNLOCK_OTHERS" = "true" ]; then SUFFIX="-unlocked"; fi
           for d in bin/targets/zte/zx279133 bin/targets/zte/zx279132; do
             [ -d "$d" ] || continue
-            find "$d" -maxdepth 1 -type f \
-                \( -name '*sysupgrade*.bin' -o -name '*initramfs*.bin' -o -name '*.itb' -o -name '*.sha256sum' \) \
-                -exec cp {} artifacts/ \;
-            [ -n "$(ls -A artifacts 2>/dev/null)" ] && SUCCESS=1
+            while IFS= read -r f; do
+              b=$(basename "$f"); e="${b##*.}"; n="${b%.*}"
+              cp "$f" "artifacts/${n}${SUFFIX}.${e}"
+            done < <(find "$d" -maxdepth 1 -type f \
+                \( -name '*sysupgrade*.bin' -o -name '*initramfs*.bin' -o -name '*.itb' -o -name '*.sha256sum' \))
           done
+          if [ -n "$(ls -A artifacts 2>/dev/null)" ]; then SUCCESS=1; fi
           ls -lh artifacts/
           echo "success=$SUCCESS" >> $GITHUB_OUTPUT
 
@@ -214,6 +276,86 @@ jobs:
             exit 1
           fi
           echo "全部产物校验通过"
+
+      # ============ [新增] 固件 DTB 自检：上机前就知道解锁有没有编进去 ============
+      # sysupgrade 会把 FIT（内含 DTB）写进 kernel1，所以 DTS 改了就一定会生效。
+      # 这里反过来把 DTB 从产物里抠出来，确认 others 已解锁、校准区仍只读。
+      - name: 校验固件内的 DTB
+        if: steps.collect.outputs.success == '1' && (inputs.device || 'star_sg350h') == 'star_sg350h'
+        run: |
+          python3 - <<'PY'
+          import glob, io, os, re, struct, subprocess, sys, tarfile, tempfile
+
+          imgs = glob.glob("artifacts/*sysupgrade*.bin")
+          if not imgs:
+              sys.exit("没有找到 sysupgrade.bin")
+          blob = open(imgs[0], "rb").read()
+
+          kernel = None
+          try:
+              with tarfile.open(fileobj=io.BytesIO(blob), mode="r:*") as t:
+                  for m in t.getmembers():
+                      if m.name.endswith("/kernel") and m.isfile():
+                          kernel = t.extractfile(m).read()
+                          break
+          except tarfile.TarError:
+              kernel = blob
+          if kernel is None:
+              sys.exit("tar 内未找到 kernel")
+
+          if kernel[:4] == b"\xd0\x0d\xfe\xed":
+              fit = kernel
+          else:
+              size = struct.unpack_from("<I", kernel, 0x58)[0]
+              fit = kernel[0x1E0:0x1E0 + size]
+          if fit[:4] != b"\xd0\x0d\xfe\xed":
+              sys.exit("kernel 中未找到 FIT")
+
+          dtb = None
+          with tempfile.TemporaryDirectory() as d:
+              itb, out = os.path.join(d, "f.itb"), os.path.join(d, "f.dtb")
+              open(itb, "wb").write(fit)
+              for idx in range(6):
+                  r = subprocess.run(["dumpimage", "-T", "flat_dt", "-p", str(idx), "-o", out, itb],
+                                     capture_output=True)
+                  if r.returncode == 0 and os.path.exists(out):
+                      b = open(out, "rb").read()
+                      if b[:4] == b"\xd0\x0d\xfe\xed":
+                          dtb = b
+                          break
+          if dtb is None:
+              sys.exit("未能提取 fdt 段（宿主机缺少 dumpimage？）")
+
+          with tempfile.NamedTemporaryFile(suffix=".dtb", delete=False) as f:
+              f.write(dtb)
+              name = f.name
+          dump = subprocess.run(["fdtdump", name], capture_output=True, text=True).stdout
+          os.unlink(name)
+
+          blocks = re.findall(r'label = "others";([\s\S]*?)\}', dump)
+          others_ro = sum(1 for b in blocks if "read-only" in b)
+          others_cnt = len(blocks)
+          total_ro = dump.count("read-only;")
+          state = "已解锁" if others_ro == 0 else "仍只读"
+
+          print(f"DTB {len(dtb)} 字节，others 节点 {others_cnt} 个，read-only 属性 {total_ro} 处")
+          print(f"others: {state}")
+
+          want = os.environ.get("UNLOCK_OTHERS") == "true"
+          if want and others_ro != 0:
+              print("::error::本应解锁 others，但产物里仍是只读——检查 DTS 是否真的被编译进去")
+              sys.exit(1)
+          if not want and others_ro == 0:
+              print("::error::本应保持只读，但产物里 others 已解锁——DTS 可能被误改")
+              sys.exit(1)
+
+          if os.environ.get("GITHUB_STEP_SUMMARY"):
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+                  s.write("### 固件 DTB 自检\n\n")
+                  s.write(f"- DTB 大小：{len(dtb)} 字节\n")
+                  s.write(f"- others 节点：{others_cnt} 个，read-only 属性共 {total_ro} 处\n")
+                  s.write(f"- others 状态：**{state}**\n\n")
+          PY
 
       # ============ [新增] 生成 SHA256SUMS，并把结果写进 Actions 摘要 ============
       - name: 生成校验清单
@@ -266,7 +408,8 @@ jobs:
             自动编译产物
             - 源码：${{ github.repository }} @ ${{ github.sha }}
             - 机型：${{ inputs.device || 'star_sg350h' }}
-            - 附加包： socat / DDNS / IPTV / UPnP（手动触发时按勾选）
+            - 附加包：socat / DDNS / IPTV / UPnP / curl / wget / htop / prism（默认全开）
+            - others 分区：${{ (github.event_name != 'workflow_dispatch' || inputs.unlock_others) && '已解锁（可用于安装 bootweb，仅解锁 others，校准区保持只读）' || '保持只读（原版行为）' }}
 
             ### 下载后先核对校验值
             ```
