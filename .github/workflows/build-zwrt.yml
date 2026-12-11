@@ -4,16 +4,23 @@
 #   [改]  移除 luci-app-timecontrol（已不需要）
 #   [改]  luci-app-prism 直接启用——它是仓库自带的本地包 package/fxfall/luci-app-prism，
 #         不在任何 feed 里，所以不用 clone，也不是之前误判的"不存在"
-#   [改]  add_extra_packages / unlock_others 默认值均为 true，push 触发也按默认走
+#   [改]  add_extra_packages 默认 true；unlock_others / add_envtools 默认 false
+#   [改]  push 触发按"日常版"走：加包、不解锁、不带 uboot-envtools（手动触发才可勾选）
+#   [改]  uboot-envtools 从默认附加包中移除，改为独立开关 add_envtools（仅手动触发有效）
 #   [新增] 产物门禁：用 fwtool -i 校验元数据 CRC，坏件直接让任务失败，绝不发出去
 #   [新增] 生成并发布 SHA256SUMS，同时把大小/校验值写进 Actions 摘要，方便下载后核对
-#   [新增] 解锁 boot + others（默认开）：SG350H 装 bootweb 的前置条件
+#   [新增] 手动可选：解锁 boot + others（默认关）：SG350H 首次装 bootweb 的前置条件
 #          注意是两块，不是一块——boot 放 env（fw_setenv bootcmd），others 放 bootweb 镜像
-#   [新增] 预置 /etc/fw_env.config + 附加包 uboot-envtools：fw_setenv 的两个前提，ZWRT 默认都没有
+#   [新增] 手动可选：预置 /etc/fw_env.config + 附加包 uboot-envtools：fw_setenv 的两个前提
+#          默认都不装（日常刷机用不到），只在手动勾选时加入
 #   [新增] 固件 DTB 自检：从 sysupgrade.bin 反查 DTB，确认 boot/others 的只读标志符合预期
 #   [新增] 附加包落地检查：某个包在 feeds 里不存在时，defconfig 会静默丢弃，这里明确报出来
 #   [改]   artifact 上传关闭二次压缩（固件是二进制，再压缩纯耗时间）
-#   [改]   env 化 ADD_EXTRA / UPLOAD_RELEASE / UNLOCK_OTHERS，push 触发与手动触发行为一致
+#   [改]   env 化 ADD_EXTRA / UPLOAD_RELEASE / UNLOCK_OTHERS / ENVTOOLS，push 触发与手动触发行为明确
+#
+# 触发方式与默认行为：
+#   push（改代码自动跑）      → 加第三方包 / 不解锁分区 / 不带 uboot-envtools / 发布 Release
+#   手动 workflow_dispatch    → 三个开关自己勾：加包、解锁 boot+others、带 uboot-envtools
 #
 # ⚠ 重要：不要用 `sysupgrade -T` 当门禁。
 #   实测这台机型上它无论文件好坏都返回退出码 0，只在 stderr 打一行
@@ -43,9 +50,14 @@ on:
         default: true
         type: boolean
       unlock_others:
-        description: '解锁 others 分区（装 bootweb 用，仅 SG350H）'
+        description: '解锁 boot + others 分区（首次装 bootweb 用，仅 SG350H，默认关）'
         required: true
-        default: true
+        default: false
+        type: boolean
+      add_envtools:
+        description: '加入 uboot-envtools（fw_setenv 用，配合解锁分区，默认关）'
+        required: true
+        default: false
         type: boolean
       upload_release:
         description: '是否发布到 GitHub Release'
@@ -71,10 +83,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360
 
-    # 手动触发时按勾选；push 触发时（无 inputs）按默认值走：加第三方包 + 解锁 others
+    # 手动触发时按勾选；push 触发时（无 inputs）走日常版：
+    #   加第三方包 ✅ / 不解锁分区 ❌ / 不带 uboot-envtools ❌ / 发布 Release ✅
     env:
       ADD_EXTRA: ${{ github.event_name != 'workflow_dispatch' || inputs.add_extra_packages }}
-      UNLOCK_OTHERS: ${{ github.event_name != 'workflow_dispatch' || inputs.unlock_others }}
+      UNLOCK_OTHERS: ${{ github.event_name == 'workflow_dispatch' && inputs.unlock_others }}
+      ENVTOOLS: ${{ github.event_name == 'workflow_dispatch' && inputs.add_envtools }}
       UPLOAD_RELEASE: ${{ github.event_name != 'workflow_dispatch' || inputs.upload_release }}
 
     steps:
@@ -149,14 +163,15 @@ jobs:
           git diff --stat || true
 
       # fw_setenv 的两个前提，ZWRT 默认两样都没有：
-      #   1) 命令本身：uboot-envtools（下面附加包里已加）
+      #   1) 命令本身：uboot-envtools（手动勾 add_envtools 才装）
       #   2) 配置文件：/etc/fw_env.config，没有就报 "Cannot open /etc/fw_env.config"
+      # 默认构建两者都不加——日常刷机不需要 fw_setenv；只有首次装 bootweb 才用得上。
       # env 布局按 bootweb 文档实测：boot 分区 0x0..0x200000，
       #   0x0..0x180000 是 BTL + U-Boot 代码，0x180000..0x200000 是 env（512 KiB），
       #   CRC 覆盖 0x180004..0x200000。fw_env.config 的 size 必须正好 0x80000，
       #   填错会读成 Bad CRC 并回退默认 env，丢掉 ethaddr / mtdparts。
-      - name: 预置 fw_env.config（fw_setenv 用）
-        if: env.UNLOCK_OTHERS == 'true' && (inputs.device || 'star_sg350h') == 'star_sg350h'
+      - name: 预置 fw_env.config（fw_setenv 用，手动可选）
+        if: (env.UNLOCK_OTHERS == 'true' || env.ENVTOOLS == 'true') && (inputs.device || 'star_sg350h') == 'star_sg350h'
         run: |
           mkdir -p target/linux/zte/base-files/etc
           cat > target/linux/zte/base-files/etc/fw_env.config <<'EOF'
@@ -222,8 +237,12 @@ jobs:
           CONFIG_PACKAGE_wget-ssl=y
           CONFIG_PACKAGE_htop=y
           CONFIG_PACKAGE_luci-app-prism=y
-          CONFIG_PACKAGE_uboot-envtools=y
           EOF
+          fi
+
+          # [改] uboot-envtools 不再默认加入，手动勾 add_envtools 才装
+          if [ "$ENVTOOLS" = "true" ]; then
+            echo "CONFIG_PACKAGE_uboot-envtools=y" >> .config
           fi
 
           make defconfig
@@ -237,7 +256,7 @@ jobs:
             echo "--- 附加包落地检查 ---"
             for pkg in luci-app-ddns ddns-scripts bind-host luci-app-zte-iptv \
                        luci-app-socat luci-app-upnp \
-                       openssh-sftp-server curl wget-ssl htop luci-app-prism uboot-envtools; do
+                       openssh-sftp-server curl wget-ssl htop luci-app-prism; do
               if grep -q "^CONFIG_PACKAGE_${pkg}=y" .config; then
                 echo "  [OK]   $pkg"
               else
@@ -245,6 +264,15 @@ jobs:
                 echo "  [MISS] $pkg"
               fi
             done
+          fi
+
+          # [新增] uboot-envtools 单独检查（只在勾选时）
+          if [ "$ENVTOOLS" = "true" ]; then
+            if grep -q '^CONFIG_PACKAGE_uboot-envtools=y' .config; then
+              echo "  [OK]   uboot-envtools（手动勾选）"
+            else
+              echo "::warning title=包未生效::uboot-envtools 未进入 .config，fw_setenv 将不可用"
+            fi
           fi
 
       - name: 下载源码包
@@ -462,9 +490,10 @@ jobs:
             自动编译产物
             - 源码：${{ github.repository }} @ ${{ github.sha }}
             - 机型：${{ inputs.device || 'star_sg350h' }}
-            - 附加包：socat / DDNS / IPTV / UPnP / curl / wget / htop / prism（默认全开）
-            - others 分区：${{ (github.event_name != 'workflow_dispatch' || inputs.unlock_others) && 'boot + others 已解锁（可装 bootweb；校准区仍只读）' || '保持只读（原版行为）' }}
-            - 装 bootweb 额外需要：uboot-envtools（已内置）+ /etc/fw_env.config（已预置）
+            - 附加包：${{ env.ADD_EXTRA == 'true' && 'socat / DDNS / IPTV / UPnP / curl / wget / htop / prism' || '无' }}${{ env.ENVTOOLS == 'true' && ' + uboot-envtools' || '' }}
+            - 分区解锁：${{ env.UNLOCK_OTHERS == 'true' && 'boot + others 已解锁（可装 bootweb；校准区仍只读）' || '保持只读（原版行为，日常刷机用这个）' }}
+            - fw_env.config：${{ (env.UNLOCK_OTHERS == 'true' || env.ENVTOOLS == 'true') && '已预置（/dev/mtd0 0x180000 0x80000 0x20000）' || '未加入（不需要 fw_setenv）' }}
+            - 首次装 bootweb 时：勾选“解锁 boot + others”与“加入 uboot-envtools”各编译一次，装好后再刷回本默认版
 
             ### 下载后先核对校验值
             ```
