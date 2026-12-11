@@ -499,13 +499,5 @@ jobs:
             ```
             sha256sum -c SHA256SUMS
             ```
-
-            ### 刷机建议
-            LuCI 网页上传大文件容易触发 `XHR request timed out`（前端超时，不代表固件有问题）。
-            稳一点的做法是用 SSH 直接刷：
-            ```
-            scp *sysupgrade.bin root@192.168.1.9:/tmp/
-            ssh root@192.168.1.9 'sysupgrade /tmp/*sysupgrade.bin'
-            ```
             刷机有风险，请先备份原厂固件与校准数据。
           files: artifacts/*
