@@ -7,8 +7,10 @@
 #   [改]  add_extra_packages / unlock_others 默认值均为 true，push 触发也按默认走
 #   [新增] 产物门禁：用 fwtool -i 校验元数据 CRC，坏件直接让任务失败，绝不发出去
 #   [新增] 生成并发布 SHA256SUMS，同时把大小/校验值写进 Actions 摘要，方便下载后核对
-#   [新增] 解锁 others 分区（默认开）：SG350H 装 bootweb 的前置条件，只解锁 others，校准区不动
-#   [新增] 固件 DTB 自检：从 sysupgrade.bin 反查 DTB，确认 others 的只读标志符合预期
+#   [新增] 解锁 boot + others（默认开）：SG350H 装 bootweb 的前置条件
+#          注意是两块，不是一块——boot 放 env（fw_setenv bootcmd），others 放 bootweb 镜像
+#   [新增] 预置 /etc/fw_env.config + 附加包 uboot-envtools：fw_setenv 的两个前提，ZWRT 默认都没有
+#   [新增] 固件 DTB 自检：从 sysupgrade.bin 反查 DTB，确认 boot/others 的只读标志符合预期
 #   [新增] 附加包落地检查：某个包在 feeds 里不存在时，defconfig 会静默丢弃，这里明确报出来
 #   [改]   artifact 上传关闭二次压缩（固件是二进制，再压缩纯耗时间）
 #   [改]   env 化 ADD_EXTRA / UPLOAD_RELEASE / UNLOCK_OTHERS，push 触发与手动触发行为一致
@@ -99,33 +101,74 @@ jobs:
             python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs \
             upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd u-boot-tools
 
-      # ============ [新增] 解锁 others：装 bootweb 的前置条件 ============
-      # 原版 DTS 把 others 锁成 read-only，Linux 侧 open(O_RDWR) 直接 EPERM，
-      # 所以装 bootweb 只能先刷一份「others 可写」的固件。
-      # 这里只删 others 的 2 处 read-only（NAND / SPI 两套分区表各一处），
-      # boot / parameter tags / GN25L95_datas 保持只读——后两个是不可再生的校准区。
-      - name: 解锁 others 分区（装 bootweb 前置）
+      # ============ 解锁 boot + others：装 bootweb 的前置条件 ============
+      # 必须解锁两块，缺一不可（这点容易搞错）：
+      #   others (0x4200000)  放 bootweb 镜像本体
+      #   boot   (0x180000)   放 U-Boot env，fw_setenv bootcmd 要写这里
+      # 只解锁 others 的话，镜像写得进去，但 bootcmd 设不了，
+      # U-Boot 不会去加载 bootweb，等于装了却进不去。
+      # 保留 parameter tags / GN25L95_datas 只读——光模块校准数据，刷坏不可再生。
+      # 结果与作者 feat/sg350h-unlocked-build 一致：read-only 8 -> 4。
+      - name: 解锁 boot 与 others 分区（装 bootweb 前置）
         if: env.UNLOCK_OTHERS == 'true' && (inputs.device || 'star_sg350h') == 'star_sg350h'
         run: |
           python3 - <<'PY'
-          import re, sys, pathlib
+          import pathlib, re, sys
+
           p = pathlib.Path("target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-star-sg350h.dts")
           src = p.read_text()
           before = src.count("read-only")
-          hit = [0]
+          total = [0]
 
-          def strip_ro(m):
-              body, n = re.subn(r'[ \t]*read-only;[ \t]*\n', '', m.group(1))
-              hit[0] += n
-              return body
+          for label in ("boot", "others"):
+              pat = re.compile(r'(label\s*=\s*"' + label + r'";[\s\S]*?)\};')
 
-          new = re.sub(r'(label\s*=\s*"others";[\s\S]*?\};)', strip_ro, src)
-          if hit[0] == 0:
-              sys.exit("未找到 others 的 read-only，DTS 结构可能已变化，请人工确认")
-          p.write_text(new)
-          print(f"已解锁 others {hit[0]} 处，read-only 总数 {before} -> {new.count('read-only')}")
+              def repl(m):
+                  body = m.group(1)
+                  if "reg" not in body:      # 只处理真正的分区节点
+                      return m.group(0)
+                  new_body, n = re.subn(r'[ \t]*read-only;[ \t]*\r?\n', '', body)
+                  total[0] += n
+                  return new_body + "};"
+
+              src = pat.sub(repl, src)
+
+          # 两套分区表（并行 NAND / SPI-NAND）各 boot 1 + others 1 = 4 处
+          if total[0] != 4:
+              sys.exit(f"预期解锁 4 处（boot 2 + others 2），实际 {total[0]} 处，DTS 结构可能已变化，请人工确认")
+
+          # 校准区必须还在，否则拒绝写盘
+          for must in ("parameter tags", "GN25L95_datas"):
+              m = re.search(r'label\s*=\s*"' + must + r'";([\s\S]*?)\};', src)
+              if not m or "read-only" not in m.group(1):
+                  sys.exit(f"{must} 的只读标志丢失，拒绝写入（校准区不能被解锁）")
+
+          p.write_text(src)
+          print(f"已解锁 boot + others 共 {total[0]} 处，read-only {before} -> {src.count('read-only')}")
           PY
           git diff --stat || true
+
+      # fw_setenv 的两个前提，ZWRT 默认两样都没有：
+      #   1) 命令本身：uboot-envtools（下面附加包里已加）
+      #   2) 配置文件：/etc/fw_env.config，没有就报 "Cannot open /etc/fw_env.config"
+      # env 布局按 bootweb 文档实测：boot 分区 0x0..0x200000，
+      #   0x0..0x180000 是 BTL + U-Boot 代码，0x180000..0x200000 是 env（512 KiB），
+      #   CRC 覆盖 0x180004..0x200000。fw_env.config 的 size 必须正好 0x80000，
+      #   填错会读成 Bad CRC 并回退默认 env，丢掉 ethaddr / mtdparts。
+      - name: 预置 fw_env.config（fw_setenv 用）
+        if: env.UNLOCK_OTHERS == 'true' && (inputs.device || 'star_sg350h') == 'star_sg350h'
+        run: |
+          mkdir -p target/linux/zte/base-files/etc
+          cat > target/linux/zte/base-files/etc/fw_env.config <<'EOF'
+          # STAR SG350H / ZX279133 U-Boot env
+          #   boot 分区: 0x0..0x200000
+          #   0x0..0x180000      BTL + U-Boot 代码（写坏就没救了，别碰）
+          #   0x180000..0x200000 U-Boot env，512 KiB，CRC 覆盖 0x180004..0x200000
+          # 列：device  offset  env_size  sector_size
+          /dev/mtd0 0x180000 0x80000 0x20000
+          EOF
+          echo "--- fw_env.config ---"
+          cat target/linux/zte/base-files/etc/fw_env.config
 
       - name: 缓存下载与 ccache
         uses: actions/cache@v4
@@ -179,6 +222,7 @@ jobs:
           CONFIG_PACKAGE_wget-ssl=y
           CONFIG_PACKAGE_htop=y
           CONFIG_PACKAGE_luci-app-prism=y
+          CONFIG_PACKAGE_uboot-envtools=y
           EOF
           fi
 
@@ -193,7 +237,7 @@ jobs:
             echo "--- 附加包落地检查 ---"
             for pkg in luci-app-ddns ddns-scripts bind-host luci-app-zte-iptv \
                        luci-app-socat luci-app-upnp \
-                       openssh-sftp-server curl wget-ssl htop luci-app-prism; do
+                       openssh-sftp-server curl wget-ssl htop luci-app-prism uboot-envtools; do
               if grep -q "^CONFIG_PACKAGE_${pkg}=y" .config; then
                 echo "  [OK]   $pkg"
               else
@@ -332,29 +376,39 @@ jobs:
           dump = subprocess.run(["fdtdump", name], capture_output=True, text=True).stdout
           os.unlink(name)
 
-          blocks = re.findall(r'label = "others";([\s\S]*?)\}', dump)
-          others_ro = sum(1 for b in blocks if "read-only" in b)
-          others_cnt = len(blocks)
+          def ro_state(name):
+              blk = re.findall(r'label = "' + name + r'";([\s\S]*?)\}', dump)
+              return len(blk), sum(1 for b in blk if "read-only" in b)
+
+          boot_cnt, boot_ro = ro_state("boot")
+          others_cnt, others_ro = ro_state("others")
           total_ro = dump.count("read-only;")
-          state = "已解锁" if others_ro == 0 else "仍只读"
 
-          print(f"DTB {len(dtb)} 字节，others 节点 {others_cnt} 个，read-only 属性 {total_ro} 处")
-          print(f"others: {state}")
+          print(f"DTB {len(dtb)} 字节，read-only 属性 {total_ro} 处")
+          print(f"  boot   : {boot_cnt} 个节点，read-only {boot_ro} 处")
+          print(f"  others : {others_cnt} 个节点，read-only {others_ro} 处")
 
+          # 装 bootweb 需要 boot(env) + others 两块都可写，缺一不可
           want = os.environ.get("UNLOCK_OTHERS") == "true"
-          if want and others_ro != 0:
-              print("::error::本应解锁 others，但产物里仍是只读——检查 DTS 是否真的被编译进去")
-              sys.exit(1)
-          if not want and others_ro == 0:
-              print("::error::本应保持只读，但产物里 others 已解锁——DTS 可能被误改")
-              sys.exit(1)
+          if want:
+              if boot_ro != 0 or others_ro != 0:
+                  print("::error::本应解锁 boot 与 others，但产物里仍有只读——检查 DTS 是否真的被编译进去")
+                  sys.exit(1)
+              state = "boot + others 均已解锁"
+          else:
+              if boot_ro == 0 or others_ro == 0:
+                  print("::error::本应保持只读，但产物里 boot/others 已解锁——DTS 可能被误改")
+                  sys.exit(1)
+              state = "boot + others 均只读（原版）"
 
           if os.environ.get("GITHUB_STEP_SUMMARY"):
               with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
                   s.write("### 固件 DTB 自检\n\n")
                   s.write(f"- DTB 大小：{len(dtb)} 字节\n")
-                  s.write(f"- others 节点：{others_cnt} 个，read-only 属性共 {total_ro} 处\n")
-                  s.write(f"- others 状态：**{state}**\n\n")
+                  s.write(f"- boot 节点 {boot_cnt} 个（read-only {boot_ro} 处）、"
+                          f"others 节点 {others_cnt} 个（read-only {others_ro} 处）\n")
+                  s.write(f"- read-only 属性总计 {total_ro} 处\n")
+                  s.write(f"- 解锁状态：**{state}**\n\n")
           PY
 
       # ============ [新增] 生成 SHA256SUMS，并把结果写进 Actions 摘要 ============
@@ -409,7 +463,8 @@ jobs:
             - 源码：${{ github.repository }} @ ${{ github.sha }}
             - 机型：${{ inputs.device || 'star_sg350h' }}
             - 附加包：socat / DDNS / IPTV / UPnP / curl / wget / htop / prism（默认全开）
-            - others 分区：${{ (github.event_name != 'workflow_dispatch' || inputs.unlock_others) && '已解锁（可用于安装 bootweb，仅解锁 others，校准区保持只读）' || '保持只读（原版行为）' }}
+            - others 分区：${{ (github.event_name != 'workflow_dispatch' || inputs.unlock_others) && 'boot + others 已解锁（可装 bootweb；校准区仍只读）' || '保持只读（原版行为）' }}
+            - 装 bootweb 额外需要：uboot-envtools（已内置）+ /etc/fw_env.config（已预置）
 
             ### 下载后先核对校验值
             ```
